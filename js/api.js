@@ -1,0 +1,171 @@
+window.RG_API = (function () {
+  const HOSTS = ['noaa-mrms-pds.s3.amazonaws.com', 'nowcoast.noaa.gov', 'opengeo.ncep.noaa.gov', 'api.rainviewer.com', 'tilecache.rainviewer.com'];
+  const MIN = 60e3, HOURS = 12;
+  const US = [-130, 55, -60, 20], GOES = [-135, 50.5, -55, 11], WORLD = [-180, 90, 180, -90];
+  async function get(url, who) {
+    const u = new URL(url);
+    if (u.protocol !== 'https:' || !HOSTS.includes(u.hostname)) throw new Error(`${who} pointed somewhere that isn't on the list.`);
+    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 45000);
+    try {
+      const r = await fetch(u, { credentials: 'omit', referrerPolicy: 'no-referrer', signal: stop.signal });
+      if (!r.ok) throw Object.assign(new Error(`${who} answered with error ${r.status}.`), { said: true });
+      return await r.blob();
+    } catch (e) {
+      if (e.said) throw e;
+      throw new Error(stop.signal.aborted ? `${who} was still sending after 45 seconds.` : `${who} couldn't be reached from this device.`);
+    } finally { clearTimeout(timer); }
+  }
+  const kept = new Map();
+  function every(name, fn) {
+    const c = kept.get(name);
+    if (c && Date.now() - c.at < 2 * MIN) return c.p;
+    const p = fn();
+    kept.set(name, { at: Date.now(), p });
+    p.catch(() => kept.delete(name));
+    return p;
+  }
+  function thin(times) {
+    const now = Date.now(), seen = new Set(), out = [];
+    for (const t of times) {
+      const step = now - t < 120 * MIN ? 4 * MIN : 10 * MIN, b = step + ':' + Math.floor(t / step);
+      if (!seen.has(b)) { seen.add(b); out.push(t); }
+    }
+    const last = times[times.length - 1];
+    if (last !== undefined && out[out.length - 1] !== last) out.push(last);
+    return out;
+  }
+  const S3 = 'https://noaa-mrms-pds.s3.amazonaws.com/', MRMS = 'MergedReflectivityQCComposite_00.50';
+  const ymd = (t) => new Date(t).toISOString().slice(0, 10).replace(/-/g, '');
+  const hms = (t) => new Date(t).toISOString().slice(11, 19).replace(/:/g, '');
+  const mrmsKey = (t) => `CONUS/${MRMS}/${ymd(t)}/MRMS_${MRMS}_${ymd(t)}-${hms(t)}.grib2.gz`;
+  async function mrmsTimes() {
+    const now = Date.now(), from = now - HOURS * 60 * MIN, out = [];
+    for (const day of new Set([ymd(from), ymd(now)])) {
+      const start = day === ymd(from) ? `&start-after=${encodeURIComponent(mrmsKey(from))}` : '';
+      const xml = await (await get(`${S3}?list-type=2&max-keys=1000&prefix=${encodeURIComponent(`CONUS/${MRMS}/${day}/`)}${start}`, 'NOAA MRMS')).text();
+      for (const m of xml.matchAll(/_(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)\.grib2\.gz<\/Key>/g)) out.push(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
+    }
+    return out.sort((a, b) => a - b);
+  }
+  const SAT = 'https://nowcoast.noaa.gov/geoserver/satellite/wms';
+  const CREF = 'https://opengeo.ncep.noaa.gov/geoserver/conus/conus_cref_qcd/ows';
+  async function wmsTimes(base, layer, who) {
+    const xml = await every(base, async () => (await get(`${base}?service=WMS&version=1.3.0&request=GetCapabilities`, who)).text());
+    const at = xml.indexOf(`<Name>${layer}</Name>`), dim = at < 0 ? null : /<Dimension[^>]*name="time"[^>]*>([^<]*)/.exec(xml.slice(at, at + 20000));
+    if (!dim) throw new Error(`${who} isn't listed right now.`);
+    return dim[1].split(',').map((s) => Date.parse(s.trim())).filter((t) => Number.isFinite(t) && Date.now() - t < HOURS * 60 * MIN).sort((a, b) => a - b);
+  }
+  const wmsPicture = (base, layer, box, w, h, t, who) => get(`${base}?service=WMS&version=1.3.0&request=GetMap&layers=${layer}&styles=&format=image/png&transparent=true&crs=EPSG:4326&bbox=${box[3]},${box[0]},${box[1]},${box[2]}&width=${w}&height=${h}&time=${new Date(t).toISOString()}`, who)
+    .then((b) => { if (b.type !== 'image/png') throw new Error(`${who} answered, and what it sent wasn't a picture.`); return b; });
+  const rainviewer = () => every('rainviewer', async () => {
+    const d = JSON.parse(await (await get('https://api.rainviewer.com/public/weather-maps.json', 'RainViewer')).text());
+    return new Map(((d.radar && d.radar.past) || []).filter((f) => /^\/v2\/radar\/\w+$/.test(f.path)).map((f) => [f.time * 1000, f.path]));
+  });
+  let th = null, id = 0;
+  const jobs = new Map();
+  function work(job, args) {
+    if (!th) {
+      th = new Worker(new URL('picture-worker.js', SELF));
+      th.onmessage = (e) => { const j = jobs.get(e.data.id); jobs.delete(e.data.id); if (j) { if (e.data.error) j[1](new Error(e.data.error)); else j[0](e.data.blob); } };
+      th.onerror = () => { for (const j of jobs.values()) j[1](new Error('The picture worker stopped.')); jobs.clear(); th = null; };
+    }
+    return new Promise((ok, no) => { jobs.set(++id, [ok, no]); th.postMessage({ id, job, args }); });
+  }
+  const SELF = document.currentScript.src;
+  const readable = (who) => (e) => { throw new Error(`${who} sent a file that couldn't be read (${e.message}).`); };
+  const goes = (wms, source, mode) => ({
+    source, box: GOES, times: () => wmsTimes(SAT, wms, source),
+    make: (t, size) => wmsPicture(SAT, wms, GOES, size === 'phone' ? 1600 : 3200, size === 'phone' ? 790 : 1580, t, source)
+      .then((b) => (mode === 'clouds' ? work('clouds', { blob: b }).catch(readable(source)) : b)),
+  });
+  const globe = (wms, source, mode) => ({
+    source, box: WORLD, times: () => wmsTimes(SAT, wms, source),
+    make: (t, size) => wmsPicture(SAT, wms, WORLD, size === 'phone' ? 1024 : 2048, size === 'phone' ? 512 : 1024, t, source)
+      .then((b) => (mode === 'clouds' ? work('clouds', { blob: b }).catch(readable(source)) : b)),
+  });
+  const LAYERS = {
+    radar: {
+      region: (size) => (size === 'phone' ? {
+        source: "NOAA's radar picture", box: US, marks: false, times: () => wmsTimes(CREF, 'conus_cref_qcd', "NOAA's radar picture"),
+        make: (t) => wmsPicture(CREF, 'conus_cref_qcd', US, 1200, 600, t, "NOAA's radar picture"),
+      } : {
+        source: 'NOAA MRMS', box: US, marks: true, times: () => every('mrms', mrmsTimes),
+        make: (t) => get(S3 + mrmsKey(t), 'NOAA MRMS').then((b) => work('mrms', { blob: b }).catch(readable('NOAA MRMS'))),
+      }),
+      world: () => ({
+        source: 'RainViewer', box: WORLD, times: async () => [...(await rainviewer()).keys()].sort((a, b) => a - b), all: true,
+        async make(t, size) {
+          const path = (await rainviewer()).get(t), list = [];
+          if (!path) return null;
+          let lost = 0, why = null;
+          await Promise.all(Array.from({ length: 16 }, async (_, i) => {
+            const x = i % 4, y = i >> 2;
+            try { list.push({ x, y, blob: await get(`https://tilecache.rainviewer.com${path}/512/2/${x}/${y}/2/1_1.png`, 'RainViewer') }); } catch (e) { lost++; why = e; }
+          }));
+          if (lost === 16) throw why;
+          return { blob: await work('tiles', { list, W: size === 'phone' ? 1024 : 2048 }).catch(readable('RainViewer')), lost: lost ? `${lost}/16` : '' };
+        },
+      }),
+    },
+    vapor: { region: () => goes('goes_water_vapor_imagery', 'GOES water vapor'), world: () => globe('global_water_vapor_imagery_mosaic', "NOAA's global water vapor") },
+    clouds: { region: () => goes('goes_longwave_imagery', 'GOES infrared', 'clouds'), world: () => globe('global_longwave_imagery_mosaic', "NOAA's global infrared", 'clouds') },
+  };
+  const HERE = new URL('../wind/', SELF).href;
+  const windIndex = () => every('wind', async () => {
+    let r;
+    try { r = await fetch(HERE + 'index.json', { cache: 'no-cache', credentials: 'omit', referrerPolicy: 'no-referrer' }); }
+    catch (_) { throw new Error("This site couldn't be reached from this device."); }
+    if (!r.ok) throw new Error(r.status === 404 ? "This site doesn't have any wind on it yet." : `This site answered with error ${r.status}.`);
+    return r.json();
+  });
+  const fhoursFor = (hours) => { const step = hours <= 12 ? 1 : hours <= 24 ? 3 : 6, a = []; for (let h = 0; h <= hours; h += step) a.push(h); return a; };
+  const frames = new Map();
+  async function wind(level, hours) {
+    const ix = await windIndex(), fhours = fhoursFor(hours).filter((h) => ix.hours.includes(h));
+    if (!/^\d{10}$/.test(ix.run)) throw new Error("This site's wind list couldn't be read.");
+    for (const k of frames.keys()) if (!k.startsWith(ix.run)) frames.delete(k);
+    const got = await Promise.all(fhours.map((h) => {
+      const f = `${ix.run}/${level}_f${String(h).padStart(3, '0')}.bin`;
+      if (!frames.has(f)) {
+        const p = (async () => {
+          let r;
+          try { r = await fetch(HERE + f, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
+          catch (_) { throw new Error("This site couldn't be reached from this device."); }
+          if (r.status === 404) { kept.delete('wind'); throw new Error('A newer run just replaced this one. Try again gets it.'); }
+          if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
+          try { return await rgUnpackWind(await r.blob()); } catch (e) { throw new Error(`A wind file couldn't be read (${e.message}).`); }
+        })();
+        p.catch(() => frames.delete(f));
+        frames.set(f, p);
+      }
+      return frames.get(f);
+    }));
+    const out = { header: ix.header, level, source: 'gfs', cycle: ix.run + 'z', cycleISO: ix.cycleISO, fhours, frames: got };
+    const age = (Date.now() - Date.parse(ix.made)) / 3600e3;
+    if (age > 14) out.notFetching = { source: 'GFS', level, reason: `This site last made new wind ${Math.round(age)} hours ago.`, at: ix.made };
+    return out;
+  }
+  return {
+    door: 'github',
+    hosts: HOSTS,
+    geo: (file, what) => rgJSON(new URL(`../geo/${file}`, SELF).pathname, what),
+    wind,
+    station: null,
+    async pictureList(layer, size) {
+      const out = { layer, notFetching: [] };
+      await Promise.all(['region', 'world'].map(async (slot) => {
+        const s = LAYERS[layer][slot](size);
+        try {
+          const all = await s.times(), times = s.all ? all : thin(all);
+          if (!times.length) throw new Error(`${s.source} answered with nothing from the last ${HOURS} hours.`);
+          out[slot] = { source: s.source, box: s.box, marks: s.marks, times };
+        } catch (e) { out.notFetching.push({ slot, source: s.source, reason: e.message }); }
+      }));
+      return out;
+    },
+    async picture(layer, slot, t, size) {
+      const r = await LAYERS[layer][slot](size).make(t, size);
+      return r instanceof Blob ? { blob: r, lost: '' } : r;
+    },
+  };
+})();

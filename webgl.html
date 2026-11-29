@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://noaa-mrms-pds.s3.amazonaws.com https://nowcoast.noaa.gov https://opengeo.ncep.noaa.gov https://api.rainviewer.com https://tilecache.rainviewer.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>rgmeteo · globe</title>
+<link rel="stylesheet" href="/rgmeteo/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">rg<span>meteo</span></div>
+    <nav class="nav">
+      <a href="/rgmeteo/" class="navlink">Flow</a>
+      <a href="/rgmeteo/webgl.html" class="navlink on">Globe<span class="beta">GL</span></a>
+    </nav>
+    <div class="sub">lit globe + live wind — real day/night</div>
+    <div class="spacer"></div>
+  </header>
+
+  <main id="stage">
+    <canvas id="gl"></canvas>
+    <canvas id="iso"></canvas>
+    <canvas id="gpu"></canvas>
+    <canvas id="fx"></canvas>
+
+    <div class="panel readout" id="readout" hidden></div>
+
+    <div class="zoomctl">
+      <button id="zoomIn" aria-label="Zoom in">＋</button>
+      <button id="zoomOut" aria-label="Zoom out">－</button>
+    </div>
+
+    <div class="legend" id="legend" aria-hidden="true">
+      <span class="dot calm"></span>calm
+      <span class="dot mid"></span>
+      <span class="dot jet"></span>jet
+    </div>
+
+    <div class="panel glnote" id="glnote" hidden></div>
+  </main>
+
+  <div class="timebar">
+    <button class="ctl play" id="playBtn" aria-label="Play/pause">❚❚</button>
+    <div class="timeline" id="timeline" title="Drag to scrub the forecast">
+      <div class="tl-ticks" id="tlTicks"></div>
+      <div class="tl-head" id="tlHead"></div>
+    </div>
+    <button class="ctl" id="speedBtn" title="Loop speed — how fast the forecast &amp; radar play">⏱ 0.5×</button>
+    <button class="ctl" id="windBtn" title="Wind speed — particle animation only (doesn't move the clock)">💨 1×</button>
+    <button class="ctl" id="expandBtn" title="Expand the forecast range">24h</button>
+    <div class="tl-time" id="tlTime">—</div>
+  </div>
+
+  <footer class="controls">
+    <div class="group" id="levels" role="group" aria-label="Pressure level"></div>
+    <button class="ctl" id="compareBtn" title="Overlay surface wind against an upper level — read the shear where they disagree">⇅ Compare: off</button>
+    <button class="ctl" id="layersBtn" title="Choose map layers">☰ Layers</button>
+    <div class="spacer"></div>
+    <span class="station">Data: NOAA/NWS, RainViewer, Natural Earth</span><span class="station" id="station" hidden></span>
+  </footer>
+
+  <script src="/rgmeteo/js/notices.js"></script>
+  <script src="/rgmeteo/js/windpack.js"></script>
+  <script src="/rgmeteo/js/api.js"></script>
+  <script src="/rgmeteo/js/globe.js"></script>
+  <script src="/rgmeteo/js/glglobe.js"></script>
+  <script src="/rgmeteo/js/particles.js"></script>
+  <script src="/rgmeteo/js/pictures.js"></script>
+  <script src="/rgmeteo/js/isobars.js"></script>
+  <script src="/rgmeteo/js/gpu-particles.js"></script>
+  <script src="/rgmeteo/js/ramps.js"></script>
+  <script src="/rgmeteo/js/app.js"></script>
+</body>
+</html>
