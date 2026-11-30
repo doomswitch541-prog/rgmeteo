@@ -3,7 +3,7 @@
  * folded in, low bytes and high bytes apart, and gzipped. public/js/windpack.js reads it back.
  *   [uint32 header length][header JSON][low bytes][high bytes]   all of it gzipped */
 const zlib = require('zlib');
-const STEP = { u: 0.4, v: 0.4, t: 0.4, rh: 2, mslp: 0.1, cape: 20, hgt: 2, elev: 4, h: 4, e: 4 };   // m/s, m/s, °C, %, hPa, J/kg, m, m
+const STEP = { u: 0.4, v: 0.4, t: 0.4, rh: 2, mslp: 0.1, cape: 20, hgt: 2, elev: 4, h: 4, e: 4, r: 3, p: 0.5, d: 0.4 };   // m/s, m/s, °C, %, hPa, J/kg, m, m
 function pack(frame, header) {
   const n = header.nx * header.ny, keys = Object.keys(frame).filter((k) => STEP[k.split(':')[0]]);
   const low = Buffer.alloc(n * keys.length), high = Buffer.alloc(n * keys.length);

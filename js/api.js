@@ -133,34 +133,45 @@ window.RG_API = (function () {
   });
   const fhoursFor = (hours) => { const step = hours <= 12 ? 1 : hours <= 24 ? 3 : 6, a = []; for (let h = 0; h <= hours; h += step) a.push(h); return a; };
   const frames = new Map();                                 // file -> frame, so ranges and levels share what they have in common
+  function frameFile(f) {
+    if (!frames.has(f)) {
+      const p = (async () => {
+        let r;
+        try { r = await fetch(HERE + f, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
+        catch (_) { throw new Error("This site couldn't be reached from this device."); }
+        if (r.status === 404) { kept.delete('wind'); throw new Error('A newer run just replaced this one. Try again gets it.'); }
+        if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
+        try { return await rgUnpackWind(await r.blob()); } catch (e) { throw new Error(`A wind file couldn't be read (${e.message}).`); }
+      })();
+      p.catch(() => frames.delete(f));
+      frames.set(f, p);
+    }
+    return frames.get(f);
+  }
   async function wind(level, hours) {
     const ix = await windIndex(), fhours = fhoursFor(hours).filter((h) => ix.hours.includes(h));
     if (!/^\d{10}$/.test(ix.run)) throw new Error("This site's wind list couldn't be read.");
-    for (const k of frames.keys()) if (!k.startsWith(ix.run)) frames.delete(k);
-    const got = await Promise.all(fhours.map((h) => {
-      const f = `${ix.run}/${level}_f${String(h).padStart(3, '0')}.bin`;
-      if (!frames.has(f)) {
-        const p = (async () => {
-          let r;
-          try { r = await fetch(HERE + f, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
-          catch (_) { throw new Error("This site couldn't be reached from this device."); }
-          if (r.status === 404) { kept.delete('wind'); throw new Error('A newer run just replaced this one. Try again gets it.'); }
-          if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
-          try { return await rgUnpackWind(await r.blob()); } catch (e) { throw new Error(`A wind file couldn't be read (${e.message}).`); }
-        })();
-        p.catch(() => frames.delete(f));
-        frames.set(f, p);
-      }
-      return frames.get(f);
-    }));
+    for (const k of frames.keys()) if (!k.startsWith('euro') && !k.startsWith(ix.run)) frames.delete(k);
+    const got = await Promise.all(fhours.map((h) => frameFile(`${ix.run}/${level}_f${String(h).padStart(3, '0')}.bin`)));
     const out = { header: ix.header, level, source: 'gfs', cycle: ix.run + 'z', cycleISO: ix.cycleISO, fhours, frames: got };
     const age = (Date.now() - Date.parse(ix.made)) / 3600e3;
     if (age > 14) out.notFetching = { source: 'GFS', level, reason: `This site last made new wind ${Math.round(age)} hours ago.`, at: ix.made };
     return out;
   }
-  async function column(run, fhour) {
+  // The euro: its own files beside GFS's, made by the same builder.
+  async function euro(level, t0, t1, step) {
+    const ix = await windIndex(), e = ix.euro;
+    if (!e) throw new Error("This site hasn't made its first euro files yet.");
+    if (e.why) throw new Error(e.why);
+    if (!/^\d{10}$/.test(e.run)) throw new Error("This site's euro list couldn't be read.");
+    for (const k of frames.keys()) if (k.startsWith('euro') && !k.startsWith(`euro/${e.run}`)) frames.delete(k);
+    const fhours = rgEuroHours(e.cycleISO, e.hours, t0, t1, step);
+    const got = await Promise.all(fhours.map((h) => frameFile(`euro/${e.run}/${level}_f${String(h).padStart(3, '0')}.bin`)));
+    return { header: ix.header, level, source: 'euro', cycleISO: e.cycleISO, fhours, frames: got };
+  }
+  async function column(run, fhour, kind = 'column') {
     let r;
-    try { r = await fetch(`${HERE}${run}/column_f${String(fhour).padStart(3, '0')}.bin`, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
+    try { r = await fetch(`${HERE}${run}/${kind}_f${String(fhour).padStart(3, '0')}.bin`, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
     catch (_) { throw new Error("This site couldn't be reached from this device."); }
     if (r.status === 404) { kept.delete('wind'); throw new Error('A newer run just replaced this one. Tapping a level gets it.'); }
     if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
@@ -168,10 +179,11 @@ window.RG_API = (function () {
   }
   return {
     door: 'github',
-    copy: 'GitHub 11/29, 7:38 PM',
+    copy: 'GitHub 11/29, 10:13 PM',
     hosts: HOSTS,
     geo: (file, what) => rgJSON(new URL(`../geo/${file}`, SELF).pathname, what),
     wind,
+    euro,
     column,
     station: null,
     async pictureList(layer, size) {

@@ -23,6 +23,7 @@ let flowPic = null, flowTag = '';        // Flow: the pictures to draw at the pl
 let moving = false, movedAt = 0;         // Flow: drawn rough while the globe is being moved, sharp once it rests
 let isobars = false;          // pressure-isobar line layer (independent of the base overlay)
 let isoCanvas, isoCtx, isoDirty = true, isoSegs = null, isoCenters = null;   // isobar overlay canvas + cache (+ H/L centers)
+let isoSets = [];             // what's contoured: one model's lines, or GFS's and the euro's in their own colors
 let isoSig = null, isoCfg = null;   // cache key (field-kind:step:frame) + the active contour config (kind/step/ref/unit), so contours recompute only when they truly change
 // GPU wind advection (the nullschool technique): tens of thousands of particles advected in a
 // fragment shader, on their own #gpu canvas. Device-safe (WebGL1, RGBA8) with a hard CPU
@@ -33,8 +34,8 @@ let lastClickLon = null, lastClickLat = null;    // last read point, for the ver
 const STACK = ['surface', '925hPa', '850hPa', '700hPa', '500hPa', '300hPa', '250hPa'];   // every level there's a map of, bottom to top
 // Render model: `layers` = one field normally, two in compare (lower + upper), all read
 // at the SAME instant `ft` (SPEC §3: one evolving state, every view agrees).
-let layers = [];              // [{ field, mode:'speed'|'lower'|'upper', level }]
-let compare = false;
+let layers = [];              // [{ field, mode:'speed'|'lower'|'upper', level, model:'gfs'|'euro' }]
+let compare = false, cmpKind = 'levels';   // what Compare compares: 'levels' (two levels of GFS) or 'models' (GFS and the euro at one level)
 let highlightMode = null;     // in compare: 'lower'|'upper' to isolate that flow on the globe, or null
 let level = 'surface';        // single-mode level
 let lowerLevel = 'surface', upperLevel = '250hPa';   // compare: the two levels, the lower one drawn cool and the upper one warm
@@ -116,12 +117,24 @@ async function boot() {
   const wb = document.getElementById('windBtn'); if (wb) wb.textContent = '💨 ' + WIND_LABELS[windIdx];
   bind('expandBtn', 'onclick', cycleExpand);
   const eb = document.getElementById('expandBtn'); if (eb) eb.textContent = rangeHours + 'h';
-  document.getElementById('readout').addEventListener('click', (e) => {
+  const ro = document.getElementById('readout');           // a finger on the Skew-T reads that height
+  let reading = false;
+  const skewRead = (e) => {
+    const svg = ro.querySelector('.skew'); if (!svg) return;
+    const b = svg.getBoundingClientRect();
+    skewTouch = rgSkew.pressureAt(clamp((e.clientY - b.top) / b.height, 0, 1));
+    if (performance.now() - roAt > 30) readGeo({ lon: lastClickLon, lat: lastClickLat });
+  };
+  ro.addEventListener('pointerdown', (e) => { if (e.target.closest('.skew')) { reading = true; try { ro.setPointerCapture(e.pointerId); } catch (_) { /* a made-up pointer, in tests */ } skewRead(e); } });
+  ro.addEventListener('pointermove', (e) => { if (reading) skewRead(e); });
+  for (const t of ['pointerup', 'pointercancel']) ro.addEventListener(t, () => { reading = false; });
+  ro.addEventListener('click', (e) => {
     if (e.target.closest('.ro-x')) return closeRead();
     const tab = e.target.closest('[data-col]'), dot = e.target.closest('.hodo-dot');
     const again = () => { if (lastClickLon !== null) readGeo({ lon: lastClickLon, lat: lastClickLat }); };
     if (tab) {
       if (tab.dataset.col === 'again') for (const [k, c] of columns) if (c.why) columns.delete(k);
+      skewTouch = null;
       if (tab.dataset.col !== 'again') { colView = tab.dataset.col; try { localStorage.setItem('rgmeteo-column', colView); } catch (_) { /* private window */ } }
       return again();
     }
@@ -201,10 +214,18 @@ function updateGLOverlay() {
 }
 // The two real hours around the playhead, and how far it is between them.
 let fieldNo = 0;                                       // goes up with every new field, so nothing old is reused
-function hoursAround(pf) {
-  const f0 = Math.min(Math.floor(ft), pf.nFrames - 1), f1 = Math.min(f0 + 1, pf.nFrames - 1);
-  return { f0, f1, t: f1 === f0 ? 0 : ft - Math.floor(ft) };
+function hoursAround(pf, at = ft) {
+  const f0 = Math.min(Math.floor(at), pf.nFrames - 1), f1 = Math.min(f0 + 1, pf.nFrames - 1);
+  return { f0, f1, t: f1 === f0 ? 0 : at - Math.floor(at) };
 }
+// Where the playhead is inside one layer's own hours. The euro starts at its own hour and comes every
+// 3, so it goes by the real time on the clock. null = its hours don't reach this time, so it isn't drawn.
+function ftOf(L) {
+  if (L === layers[0]) return ft;
+  const fh = L.field.fhours, h = (playheadMs() - Date.parse(L.field.cycleISO)) / 3600e3;
+  return h < fh[0] - 1e-4 || h > fh[fh.length - 1] + 1e-4 ? null : fhourToFt(L.field, h);
+}
+const models = () => compare && cmpKind === 'models';
 const QUARTERS = 4;                                    // canvas color maps and contours move in quarters of the way between hours
 const quarter = (t) => Math.min(QUARTERS - 1, Math.floor(t * QUARTERS + 1e-6)) / QUARTERS;
 function between(a, b, q) {
@@ -321,23 +342,33 @@ function drawOverlays() {
   if (!anyOn) { if (overlaysDrawn) { isoCtx.clearRect(0, 0, W, H); overlaysDrawn = false; isoSegs = null; } return; }
   const pf = primary();
   if (isobars && pf && pf.frames && pf.nFrames) {
-    const { f0, f1, t } = hoursAround(pf), q = quarter(t);
-    const cfg = isobarConfig(pf, f0);
-    const sig = cfg ? `${cfg.kind}:${cfg.step}:${fieldNo}:${f0}:${q}` : 'none';
+    // Each model's own lines from its own hours, never an average of the two.
+    const two = models() && layers.length === 2, sets = [];
+    for (const L of two ? layers : [layers[0]]) {
+      const at = ftOf(L); if (at === null) continue;
+      const { f0, f1, t } = hoursAround(L.field, at), q = quarter(t), cfg = isobarConfig(L.field, f0, two);
+      sets.push({ L, f0, f1, q, cfg, sig: cfg ? `${cfg.kind}:${cfg.step}:${fieldNo}:${f0}:${q}` : 'none' });
+    }
+    const sig = sets.map((s) => s.sig).join('|') + (two ? ':two' : '');
     if (sig !== isoSig) {                                   // recompute contours + centers only when field/step/frame changes
-      isoCfg = cfg;
-      if (cfg && q) { const n = isobarConfig(pf, f1); if (n && n.kind === cfg.kind) cfg.field = between(cfg.field, n.field, q); }
-      if (cfg) {
-        isoSegs = rgIsobarSegments(cfg.field, pf.header, { step: cfg.step });
-        isoCenters = rgPressureCenters(cfg.field, pf.header, cfg.kind === 'hgt' ? { prom: 18, cap: 40 } : { prom: 4, cap: 40 });
-      } else { isoSegs = null; isoCenters = []; }
+      isoSets = [];
+      for (const { L, f1, q, cfg } of sets) {
+        if (!cfg) continue;
+        if (q) { const n = isobarConfig(L.field, f1, two); if (n && n.kind === cfg.kind) cfg.field = between(cfg.field, n.field, q); }
+        isoSets.push({
+          cfg, field: L.field, color: two ? MODEL_RGB[L.mode] : null, under: two && L.mode === 'lower',
+          segs: rgIsobarSegments(cfg.field, L.field.header, { step: cfg.step }),
+          centers: rgPressureCenters(cfg.field, L.field.header, cfg.kind === 'hgt' ? { prom: 18, cap: 40 } : { prom: 4, cap: 40 }),
+        });
+      }
+      const s = isoSets[0]; isoCfg = s ? s.cfg : null; isoSegs = s ? s.segs : null; isoCenters = s ? s.centers : [];
       isoSig = sig; isoDirty = true;
     }
   }
   if (!isoDirty) return;                                    // otherwise reuse what's on the canvas
   isoDirty = false; overlaysDrawn = true;
   isoCtx.clearRect(0, 0, W, H);
-  if (isobars && isoSegs) drawIsobarLines();
+  if (isobars && isoSegs) { const taken = []; for (const s of isoSets) drawIsobarLines(s); if (!moving) for (const s of isoSets) drawIsobarLabels(s.best, s.cfg, s.color, taken); for (const s of isoSets) drawPressureCenters(s); }
   // Cities + landmarks share ONE declutter set so their labels never pile up. Landmarks are
   // placed first (curated → priority), then cities fill the gaps around them.
   const placed = [];
@@ -348,19 +379,20 @@ function drawOverlays() {
 // Pick what to contour and how, from the current level + frame. SURFACE → MSLP isobars (2 hPa,
 // bold every 20, ref 1013 for the tint). An UPPER level with a height field → geopotential-height
 // contours (30 m, or 20 m zoomed; bold every 120; ref = field mean). Returns null if no field.
-function isobarConfig(pf, f0) {
+const MODEL_RGB = { lower: '120,190,255', upper: '255,200,110' };   // GFS cool, the euro warm
+function isobarConfig(pf, f0, two = false) {
   const fr = pf.frames[f0]; if (!fr) return null;
   const lvl = layers[0] ? layers[0].level : level;          // the level that's really drawn, not the button last pressed
   if (lvl !== 'surface' && fr.hgt) {
-    const step = zoom >= 2.4 ? 20 : 30;
+    const step = two ? 60 : zoom >= 2.4 ? 20 : 30;           // two models: half as many lines each, so both can be read
     let s = 0, n = 0; for (const v of fr.hgt) if (isFinite(v)) { s += v; n++; }
     return { kind: 'hgt', field: fr.hgt, step, majorEvery: 120, labeledEvery: 60, unit: 'm', ref: n ? s / n : null, tintScale: 130 };
   }
-  if (fr.mslp) return { kind: 'mslp', field: fr.mslp, step: 2, majorEvery: 20, labeledEvery: 4, unit: 'mb', ref: 1013, tintScale: 13 };
+  if (fr.mslp) return { kind: 'mslp', field: fr.mslp, step: two ? 4 : 2, majorEvery: 20, labeledEvery: 4, unit: 'mb', ref: 1013, tintScale: 13 };
   return null;
 }
-function drawIsobarLines() {
-  const cfg = isoCfg; if (!cfg) return;
+function drawIsobarLines(set) {
+  const { cfg, segs, color, under } = set;
   isoCtx.lineCap = 'round'; isoCtx.lineJoin = 'round';
   const NB = 7, ref = cfg.ref, scale = cfg.tintScale;       // tint bins low→high
   const binOf = (lv) => ref == null ? (NB - 1) >> 1 : Math.max(0, Math.min(NB - 1, Math.round(((Math.max(-1, Math.min(1, (lv - ref) / scale))) + 1) / 2 * (NB - 1))));
@@ -370,7 +402,7 @@ function drawIsobarLines() {
   // cells and each cell keeps its best one, so long sweeping lines get numbers too.
   const CELL = Math.max(58, 96 - zoom * 10), best = new Map();
   const { cx, cy, R } = globe, sl = Math.sin(globe.lon0 * D2R), cl = Math.cos(globe.lon0 * D2R), sp = Math.sin(globe.lat0 * D2R), cp = Math.cos(globe.lat0 * D2R);
-  const { n, v, lv } = isoSegs;
+  const { n, v, lv } = segs;
   for (let k = 0, o = 0; k < n; k++, o += 6) {
     const z1 = cp * (v[o] * sl + v[o + 2] * cl) + sp * v[o + 1], z2 = cp * (v[o + 3] * sl + v[o + 5] * cl) + sp * v[o + 4];
     if (z1 < 0 || z2 < 0) continue;                         // around the back
@@ -390,15 +422,17 @@ function drawIsobarLines() {
     if (!was || rank > was.rank || (rank === was.rank && dist < was.dist)) best.set(key, { mx, my, lv: level, rank, dist, dx: bx - ax, dy: by - ay });
   }
   const tintCss = (bin, alpha) => {
+    if (color) return `rgba(${color},${alpha})`;
     const t = (bin / (NB - 1)) * 2 - 1;                     // -1 low .. +1 high
     const r = 210 + t * 44, g = 224 - Math.abs(t) * 52, bl = 240 - t * 78;
     return `rgba(${r | 0},${Math.max(120, g) | 0},${Math.max(150, bl) | 0},${alpha})`;
   };
-  isoCtx.strokeStyle = 'rgba(6,12,20,0.55)'; isoCtx.lineWidth = 2.3; if (!moving) isoCtx.stroke(halo);      // contrast under-layer
-  for (let k = 0; k < NB; k++) { isoCtx.strokeStyle = tintCss(k, 0.62); isoCtx.lineWidth = 0.9; isoCtx.stroke(thin[k]); }
-  for (let k = 0; k < NB; k++) { isoCtx.strokeStyle = tintCss(k, 0.95); isoCtx.lineWidth = 1.8; isoCtx.stroke(bold[k]); }
-  if (!moving) drawIsobarLabels(best);
-  drawPressureCenters();
+  // Two models: GFS is the wider line underneath, so where they agree the euro runs down the middle of it.
+  const wide = under ? 1.1 : 0;
+  isoCtx.strokeStyle = 'rgba(6,12,20,0.55)'; isoCtx.lineWidth = 2.3 + wide; if (!moving && (!color || under)) isoCtx.stroke(halo);      // contrast under-layer
+  for (let k = 0; k < NB; k++) { isoCtx.strokeStyle = tintCss(k, color ? 0.85 : 0.62); isoCtx.lineWidth = 0.9 + wide; isoCtx.stroke(thin[k]); }
+  for (let k = 0; k < NB; k++) { isoCtx.strokeStyle = tintCss(k, 0.95); isoCtx.lineWidth = (color ? 1.5 : 1.8) + wide * 1.3; isoCtx.stroke(bold[k]); }
+  set.best = best;
 }
 // hPa labels on the 4-hPa isobars (major ones bolder) — placed with a minimum screen spacing
 // so contours stay readable, oriented along the line, dark halo for legibility over any base.
@@ -408,16 +442,20 @@ function drawIsobarLines() {
 // every region that has a contour gets a number instead of the labels clustering near the H/L.
 // Within a cell prefer the higher-rank line (major > 4-mb > fine) nearest the cell centre. Heights
 // labeled in decameters (chart convention). Cell size shrinks with zoom → denser labels up close.
-function drawIsobarLabels(best) {
-  const isHgt = isoCfg && isoCfg.kind === 'hgt';
+function drawIsobarLabels(best, cfg, color, taken) {
+  const isHgt = cfg.kind === 'hgt';
   isoCtx.textAlign = 'center'; isoCtx.textBaseline = 'middle';
   for (const c of best.values()) {
+    if (color) {                                            // two models: their numbers don't land on each other
+      if (taken.some((q) => Math.abs(q.x - c.mx) < 34 && Math.abs(q.y - c.my) < 20)) continue;
+      taken.push({ x: c.mx, y: c.my });
+    }
     const lab = isHgt ? String(Math.round(c.lv / 10)) : String(Math.round(c.lv)), isMaj = c.rank === 2;
     isoCtx.font = (isMaj ? '700 11px' : '600 10px') + ' ui-monospace, Menlo, monospace';
     let ang = Math.atan2(c.dy, c.dx); if (ang > Math.PI / 2) ang -= Math.PI; if (ang < -Math.PI / 2) ang += Math.PI;
     isoCtx.save(); isoCtx.translate(c.mx, c.my); isoCtx.rotate(ang);
     isoCtx.lineWidth = 3; isoCtx.strokeStyle = 'rgba(6,12,18,0.85)'; isoCtx.strokeText(lab, 0, 0);
-    isoCtx.fillStyle = isMaj ? 'rgba(240,247,255,0.96)' : 'rgba(224,234,244,0.86)'; isoCtx.fillText(lab, 0, 0);
+    isoCtx.fillStyle = color ? `rgba(${color},.98)` : isMaj ? 'rgba(240,247,255,0.96)' : 'rgba(224,234,244,0.86)'; isoCtx.fillText(lab, 0, 0);
     isoCtx.restore();
   }
 }
@@ -432,23 +470,30 @@ function mslpTendency3h(field, lon, lat) {
   if (a.mslp === undefined || b.mslp === undefined) return null;
   return b.mslp - a.mslp;
 }
-function drawPressureCenters() {
-  if (!isoCenters) return;
+function drawPressureCenters({ cfg, field, centers, color, under }) {
   isoCtx.textAlign = 'center'; isoCtx.textBaseline = 'middle';
-  const pf = primary(), showTend = isoCfg && isoCfg.kind === 'mslp';
+  const showTend = !color && cfg.kind === 'mslp';           // two models: just the letter and the number, each in its own color
   const stamp = (text, x, y, fill, font, hw) => {
     isoCtx.font = font;
     isoCtx.lineWidth = hw; isoCtx.strokeStyle = 'rgba(4,10,16,0.9)'; isoCtx.strokeText(text, x, y);
     isoCtx.fillStyle = fill; isoCtx.fillText(text, x, y);
   };
-  for (const c of isoCenters) {
+  for (const c of centers) {
     const q = globe.project(c.lon, c.lat); if (!q.visible) continue;
     const isH = c.type === 'H';
+    if (color) {
+      const sx = q.x + (under ? -17 : 17);                  // GFS on the left of its dot, the euro on the right
+      isoCtx.beginPath(); isoCtx.arc(q.x, q.y, 3.2, 0, 2 * Math.PI);
+      isoCtx.fillStyle = `rgba(${color},1)`; isoCtx.fill(); isoCtx.lineWidth = 1.4; isoCtx.strokeStyle = 'rgba(4,10,16,.9)'; isoCtx.stroke();
+      stamp(c.type, sx, q.y - 5, `rgba(${color},.98)`, '700 16px Inter, system-ui, sans-serif', 3.5);
+      stamp(String(Math.round(c.val)), sx, q.y + 8, `rgba(${color},.95)`, '600 10px ui-monospace, Menlo, monospace', 3);
+      continue;
+    }
     stamp(c.type, q.x, q.y - 1, isH ? 'rgba(120,180,255,0.98)' : 'rgba(255,120,120,0.98)', '700 20px Inter, system-ui, sans-serif', 3.5);
     let yy = q.y + 13;
     stamp(String(Math.round(c.val)), q.x, yy, 'rgba(226,236,246,0.9)', '600 10px ui-monospace, Menlo, monospace', 3);
     if (showTend) {
-      const tend = mslpTendency3h(pf, c.lon, c.lat);
+      const tend = mslpTendency3h(field, c.lon, c.lat);
       if (tend !== null && Math.abs(tend) >= 0.3) {          // falling = warm (stormy), rising = cool
         yy += 12;
         stamp((tend > 0 ? '↑' : '↓') + Math.abs(tend).toFixed(1), q.x, yy,
@@ -694,6 +739,12 @@ async function fetchField(lvl) {
   if (!d.frames || !d.frames.length) throw new Error('The run came back with no hours in it.');
   return d;
 }
+// The euro for the same stretch of real time GFS covers: every 3 hours, or every 6 when GFS is.
+async function fetchEuro(lvl, gfs) {
+  const hold = Math.floor(Date.now() / 216e5) * 216e5;      // GFS not there: from the last 6-hour mark on
+  const [t0, t1] = await gfs.then((d) => { const c = Date.parse(d.cycleISO); return [c + d.fhours[0] * 3600e3, c + d.fhours[d.fhours.length - 1] * 3600e3]; }, () => [hold, hold + rangeHours * 3600e3]);
+  return RG_API.euro(lvl, t0, t1, rangeHours > 24 ? 6 : 3);
+}
 // "12z run (Sun 6:00 AM CST)"
 function runLabel(iso) {
   const d = new Date(iso);
@@ -705,11 +756,24 @@ const hoursOld = (iso) => { const h = Math.round((Date.now() - new Date(iso)) / 
 function gfsNotice(bad, old, split) {
   const names = (a) => a.map(x => lvlLabel(x.level)).join(' and ');
   const parts = [];
-  if (bad.length) parts.push(`GFS ${names(bad)} isn't fetching. ${bad[0].reason} ${layers.length ? `Only ${lvlLabel(layers[0].level)} is drawn.` : bad[0].miss ? 'No saved run reaches now, so no wind is drawn.' : 'No wind is drawn.'}`);
+  if (bad.length) parts.push(`GFS ${names(bad)} isn't fetching. ${bad[0].reason} ${layers.length ? `Only ${layers[0].model === 'euro' ? 'the euro' : lvlLabel(layers[0].level)} is drawn.` : bad[0].miss ? 'No saved run reaches now, so no wind is drawn.' : 'No wind is drawn.'}`);
   if (old.length) parts.push(`${bad.length ? '' : `GFS isn't fetching. ${old[0].reason} `}Showing the last run that loaded: ${runLabel(old[0].cycleISO)}, ${hoursOld(old[0].cycleISO)}.`);
   if (split) parts.push(`Compare needs both levels from one run. ${split} Only ${lvlLabel(layers[0].level)} is drawn.`);
   if (parts.length) rgNotices.set('gfs', { text: parts.join(' '), retry: retryGfs });
   else rgNotices.clear('gfs');
+}
+// Past the end (or before the start) of the euro's hours: GFS goes on alone and the strip says so.
+let euroOut = false;
+function watchEuro() {
+  const out = models() && layers.length === 2 && ftOf(layers[1]) === null;
+  if (out === euroOut) return;
+  euroOut = out;
+  if (out) { const f = layers[1].field; rgNotices.set('euroout', { kind: 'info', text: `The euro's ${f.cycleISO.slice(11, 13)}z run doesn't reach this hour, so only GFS is drawn here.` }); clearFx(); }
+  else rgNotices.clear('euroout');
+}
+function euroNotice(why) {
+  if (why) rgNotices.set('euro', { text: `The euro isn't fetching. ${why}${layers.length ? ' Only GFS is drawn.' : ''}`, retry: retryGfs });
+  else rgNotices.clear('euro');
 }
 function retryGfs() {
   columns.clear(); capeField = null; capeTried = null;
@@ -738,10 +802,11 @@ const pxPerMs = () => 0.9 * Math.pow(clamp(Math.min(W, H) / 400, 0.8, 3), 0.35);
 const reach = () => pxPerMs() / 60 / (globe.R * D2R) / (0.10 / 30);
 const trailKeep = () => 0.958;
 function makeLayer(data, mode, lvl, count) {
-  const field = new ParticleField(data, count);
+  const field = new ParticleField(data, count), model = data.source === 'euro' ? 'euro' : 'gfs';
   field.reach = reach();
-  if (mode === 'lower' && lvl !== 'surface') field.top = 60;
-  return { field, mode, level: lvl };
+  if (models()) field.top = lvl === 'surface' ? 25 : 60;    // both models on one brightness scale
+  else if (mode === 'lower' && lvl !== 'surface') field.top = 60;
+  return { field, mode, level: lvl, model };
 }
 let buildSeq = 0, wantMs = null;                       // the time on the clock, kept through level, range and run changes
 function setClock() {
@@ -755,28 +820,31 @@ async function rebuildLayers() {
   if (primary()) wantMs = playheadMs();
   const seq = ++buildSeq;                             // a newer tap wins; an older answer arriving late is dropped
   clearFx();
-  const asks = compare ? [[lowerLevel, 'lower'], [upperLevel, 'upper']] : [[level, 'speed']];
+  const two = models(), asks = two ? [[level, 'lower'], [level, 'upper', 'euro']] : compare ? [[lowerLevel, 'lower'], [upperLevel, 'upper']] : [[level, 'speed']];
   const slow = setTimeout(() => {
-    if (seq === buildSeq) rgNotices.set('gfs', { kind: 'info', text: `Still loading GFS ${asks.map(a => lvlLabel(a[0])).join(' and ')}…` });
+    if (seq === buildSeq) rgNotices.set('gfs', { kind: 'info', text: two ? `Still loading ${lvlLabel(level)} from GFS and the euro…` : `Still loading GFS ${asks.map(a => lvlLabel(a[0])).join(' and ')}…` });
   }, 4000);
-  const got = await Promise.all(asks.map(([lv]) => fetchField(lv).then(d => ({ d }), e => ({ e }))));
+  const first = fetchField(asks[0][0]);
+  const got = await Promise.all(asks.map(([lv, , who], i) => (i === 0 ? first : who === 'euro' ? fetchEuro(lv, first) : fetchField(lv)).then(d => ({ d }), e => ({ e }))));
   clearTimeout(slow);
   if (seq !== buildSeq) return;
   const bad = [], old = [];
-  let next = [], split = '';
+  let next = [], split = '', euroWhy = '';
   got.forEach(({ d, e }, i) => {
-    const [lv, mode] = asks[i];
+    const [lv, mode, who] = asks[i];
+    if (e && who === 'euro') { euroWhy = e.message; return; }
     if (e) { bad.push({ level: lv, reason: e.message, miss: !!e.miss }); return; }   // miss = the server answered and has nothing saved
     if (d.notFetching) old.push({ level: lv, reason: d.notFetching.reason, cycleISO: d.cycleISO });
     next.push(makeLayer(d, mode, lv, layerCount()));
   });
-  if (next.length === 2 && !sameRun(next[0].field, next[1].field)) {
+  if (!two && next.length === 2 && !sameRun(next[0].field, next[1].field)) {
     split = `${lvlLabel(next[0].level)} is the ${runLabel(next[0].field.cycleISO)} and ${lvlLabel(next[1].level)} is the ${runLabel(next[1].field.cycleISO)}.`;
     next = [next[0]];
   }
   layers = next;
   setClock();
   gfsNotice(bad, old.filter(o => next.some(L => L.level === o.level)), split);
+  euroNotice(euroWhy);
   capeTried = null;
   const panel = document.getElementById('readout');   // an open read-out re-reads its point from the new field
   if (!layers.length) closeRead();
@@ -793,7 +861,7 @@ async function rebuildLayers() {
 }
 const primary = () => layers[0] && layers[0].field;
 function warmup() {
-  for (let k = 0; k < 40; k++) { for (const L of layers) { L.field.step(ft); } }
+  for (let k = 0; k < 40; k++) { for (const L of layers) { L.field.step(ftOf(L) || 0); } }
   rgFadeFx(fxCtx, W, H);
   for (const L of layers) L.field.drawTrails(fxCtx, globe, L.mode);
 }
@@ -835,8 +903,9 @@ function loop(ts) {
       rgFadeFx(fxCtx, W, H, beat, trailKeep());             // one fade, then all layers
       const dimOther = compare && highlightMode, boost = overlay !== 'none';
       for (const L of layers) {
+        const at = ftOf(L); if (at === null) continue;      // outside its hours
         L.field.speed = WIND_MUL[windIdx];                  // particle motion tracks the WIND control (not the loop)
-        L.field.step(ft, beat);
+        L.field.step(at, beat);
         fxCtx.globalAlpha = (dimOther && L.mode !== highlightMode) ? 0.10 : 1;  // isolate the clicked flow
         L.field.drawTrails(fxCtx, globe, L.mode, boost);    // pop the arrows when an overlay is on
       }
@@ -845,6 +914,7 @@ function loop(ts) {
   }
   gpuWasActive = gpuActive;
   updateTime();
+  watchEuro();
   freshenRead();
   requestAnimationFrame(loop);
 }
@@ -1054,7 +1124,7 @@ function buildLevelButtons() {
   });
 }
 function onLevelClick(v) {
-  if (!compare) level = v;
+  if (!compare || models()) level = v;
   else if (v === lowerLevel) { compare = false; level = v; }                       // tapping the cool one goes back to just that level
   else setPair(lowerLevel, v);
   syncCompareBtn();
@@ -1066,24 +1136,29 @@ function setPair(a, b) {
   lowerLevel = lo; upperLevel = up;
 }
 function markActiveLevel() {
-  const active = compare ? upperLevel : level;
+  const active = compare && !models() ? upperLevel : level;
   document.querySelectorAll('.lvl').forEach(b => {
     b.classList.toggle('on', b.dataset.level === active);
-    b.classList.toggle('lower', compare && b.dataset.level === lowerLevel);
+    b.classList.toggle('lower', compare && !models() && b.dataset.level === lowerLevel);
   });
 }
-// The Compare menu: off, and any two levels.
+// The Compare menu: off, any two levels of GFS, or GFS and the euro at one level.
 function buildCompareMenu() {
   const pop = document.createElement('div');
   pop.className = 'panel layers-pop compare-pop'; pop.id = 'comparePop'; pop.hidden = true;
   const list = (name) => STACK.map((l) => `<label class="lp-opt"><input type="radio" name="${name}" value="${l}"><span>${l === 'surface' ? 'Surface' : l.replace('hPa', ' mb')}</span><span class="lp-ft">${USUAL_FT[l]}</span></label>`).join('');
-  pop.innerHTML = `<label class="lp-opt"><input type="checkbox" id="cmpOn"><span>Compare two levels</span></label>` +
-    `<div class="cmp-cols"><div><div class="lp-h cool">Under</div>${list('cmpLo')}</div><div><div class="lp-h warm">Over</div>${list('cmpUp')}</div></div>`;
+  pop.innerHTML = `<label class="lp-opt"><input type="checkbox" id="cmpOn"><span>Compare</span></label>` +
+    `<div class="vp-tabs cmp-tabs"><button class="vp-tab" data-cmp="levels">Two levels</button><button class="vp-tab" data-cmp="models">GFS and euro</button></div>` +
+    `<div class="cmp-cols" data-for="levels"><div><div class="lp-h cool">Under</div>${list('cmpLo')}</div><div><div class="lp-h warm">Over</div>${list('cmpUp')}</div></div>` +
+    `<div data-for="models"><div class="lp-h"><span class="cool">GFS</span> and <span class="warm">euro</span>, same level, same time</div>${list('cmpModel')}` +
+    `<div class="cmp-credit">Euro: © ${new Date().getUTCFullYear()} European Centre for Medium-Range Weather Forecasts (ECMWF), <a href="https://www.ecmwf.int" target="_blank" rel="noopener noreferrer">www.ecmwf.int</a>, under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>. Changed: thinned from 0.25° to 1° and rounded. ECMWF does not accept any liability whatsoever for any error or omission in the data, their availability, or for any loss or damage arising from their use.</div></div>`;
   document.getElementById('stage').appendChild(pop);
   pop.addEventListener('click', (e) => e.stopPropagation());
   document.addEventListener('click', () => { pop.hidden = true; });
   document.getElementById('cmpOn').onchange = (e) => { compare = e.target.checked; syncCompareBtn(); rebuildLayers(); };
-  pop.querySelectorAll('input[type=radio]').forEach((r) => {
+  pop.querySelectorAll('[data-cmp]').forEach((b) => { b.onclick = () => { cmpKind = b.dataset.cmp; compare = true; syncCompareBtn(); rebuildLayers(); }; });
+  pop.querySelectorAll('input[name=cmpModel]').forEach((r) => { r.onchange = () => { level = r.value; compare = true; syncCompareBtn(); rebuildLayers(); }; });
+  pop.querySelectorAll('input[name=cmpLo], input[name=cmpUp]').forEach((r) => {
     r.onchange = () => {
       const lo = r.name === 'cmpLo' ? r.value : lowerLevel, up = r.name === 'cmpUp' ? r.value : upperLevel;
       if (lo === up) { const i = STACK.indexOf(lo), o = r.name === 'cmpLo' ? Math.min(STACK.length - 1, i + 1) : Math.max(0, i - 1); setPair(lo, STACK[o === i ? (i ? i - 1 : 1) : o]); }
@@ -1097,9 +1172,12 @@ function buildCompareMenu() {
 const USUAL_FT = { surface: 'ground', '925hPa': '2,500 ft', '850hPa': '5,000 ft', '700hPa': '10,000 ft', '500hPa': '18,000 ft', '300hPa': '30,000 ft', '250hPa': '34,000 ft' };
 function syncCompareBtn() {
   const slim = window.matchMedia && matchMedia('(max-width: 640px), (max-height: 520px)').matches, pair = `${shortLvl(lowerLevel)}/${shortLvl(upperLevel)}`;
-  document.getElementById('compareBtn').textContent = compare ? (slim ? '⇅ ' + pair : `⇅ Compare: ${shortLvl(lowerLevel)} and ${shortLvl(upperLevel)}`) : slim ? '⇅ Compare' : '⇅ Compare: off';
+  document.getElementById('compareBtn').textContent = models() ? (slim ? '⇅ GFS/euro' : `⇅ GFS and euro: ${shortLvl(level)}`) : compare ? (slim ? '⇅ ' + pair : `⇅ Compare: ${shortLvl(lowerLevel)} and ${shortLvl(upperLevel)}`) : slim ? '⇅ Compare' : '⇅ Compare: off';
   const on = document.getElementById('cmpOn'); if (!on) return;
   on.checked = compare;
+  document.querySelectorAll('[data-cmp]').forEach((b) => b.classList.toggle('on', b.dataset.cmp === cmpKind));
+  document.querySelectorAll('#comparePop [data-for]').forEach((d) => { d.hidden = d.dataset.for !== cmpKind; });
+  document.querySelectorAll('input[name=cmpModel]').forEach((r) => { r.checked = r.value === level; });
   document.querySelectorAll('input[name=cmpLo]').forEach((r) => { r.checked = r.value === lowerLevel; });
   document.querySelectorAll('input[name=cmpUp]').forEach((r) => { r.checked = r.value === upperLevel; });
 }
@@ -1158,6 +1236,7 @@ function setOverlay(v) {
 function setIsobars(on) {
   isobars = on; isoDirty = true; isoSig = null;
   if (!on && isoCtx) { isoCtx.clearRect(0, 0, W, H); isoSegs = null; }
+  updateLegend();
   updateLayersBtn();
 }
 // GPU wind: hand the particle draw to the shader engine (single-layer only). Clear both the
@@ -1287,7 +1366,8 @@ function updateLegend() {
   if (!layers.length) { el.innerHTML = ''; return; }
   if (compare) {
     const key = { lower: 'rgba(120,190,255,.9)', upper: 'rgba(255,200,110,.95)' };
-    el.innerHTML = layers.map(L => `<span class="dot" style="background:${key[L.mode] || key.lower}"></span>${L.level === 'surface' ? 'surface' : lvlLabel(L.level)}`).join('');
+    if (models()) el.innerHTML = layers.map(L => `<span class="dot" style="background:${key[L.mode]}"></span>${L.model === 'euro' ? 'euro' : 'GFS'}`).join('') + dim(`${level === 'surface' ? 'surface' : lvlLabel(level)}${isobars ? ' · pale lines = both agree' : ''} · euro © ECMWF`);
+    else el.innerHTML = layers.map(L => `<span class="dot" style="background:${key[L.mode] || key.lower}"></span>${L.level === 'surface' ? 'surface' : lvlLabel(L.level)}`).join('');
   } else {
     el.innerHTML = `<span class="dot calm"></span>calm<span class="dot mid"></span><span class="dot jet"></span>jet`;
   }
@@ -1469,7 +1549,7 @@ function shrinkRead(small) {
 function closeRead() {
   document.getElementById('readout').hidden = true;
   document.getElementById('stage').classList.remove('reading');
-  lastClickLon = lastClickLat = null; isoDirty = true;
+  lastClickLon = lastClickLat = skewTouch = null; isoDirty = true;
 }
 // While the clock moves, the numbers move with it.
 function freshenRead() {
@@ -1481,7 +1561,8 @@ function readGeo(geo) {
   const panel = document.getElementById('readout'), was = panel.scrollTop;
   const loc = `${fmtLat(geo.lat)}, ${fmtLon(geo.lon)}`, near = nearestCity(geo.lon, geo.lat);
   let sum, body;
-  if (layers.length === 2) {
+  if (layers.length === 2 && models()) ({ sum, body } = modelsRead(geo, loc));
+  else if (layers.length === 2) {
     const lo = layers[0].field.sample(geo.lon, geo.lat, ft);
     const up = layers[1].field.sample(geo.lon, geo.lat, ft);
     const su = up.u - lo.u, sv = up.v - lo.v;               // shear vector = upper − surface
@@ -1502,14 +1583,14 @@ function readGeo(geo) {
       ? ` <span class="dim" style="color:${tend > 0 ? 'rgba(150,200,255,.95)' : 'rgba(255,170,120,.98)'}">${tend > 0 ? '↑' : '↓'}${Math.abs(tend).toFixed(1)} mb/3h</span>` : '';
     sum = `<b>${mphFrom(w)}</b>${w.t !== undefined ? ` <b>${cToF(w.t).toFixed(0)}°F</b>` : ''} <span class="dim">${near ? esc(near.name) : loc}</span>`;
     body =
-      `<div class="ro-h">${loc} · ${lvlLabel(layers[0].level)}</div>` +
+      `<div class="ro-h">${loc} · ${lvlLabel(layers[0].level)}${layers[0].model === 'euro' ? ', euro' : ''}</div>` +
       cityLine(geo.lon, geo.lat) +
       (w.t !== undefined ? `<div class="ro-row"><span>temp</span>${fmtTemp(w.t)}</div>` : '') +
       (w.rh !== undefined ? `<div class="ro-row"><span>humidity</span><b>${Math.round(w.rh)} %</b></div>` : '') +
       (w.mslp !== undefined ? `<div class="ro-row"><span>pressure</span><b>${hpaToInHg(w.mslp).toFixed(2)} inHg</b>${tendSpan}</div>` : '') +
       `<div class="ro-row"><span>wind</span><b>${msToMph(spd).toFixed(0)} mph</b> <span class="dim"><span class="fr">from </span>${compass(windFrom(w.u, w.v))}</span></div>`;
   }
-  panel.classList.toggle('small', roSmall); panel.classList.toggle('hodo-on', !roSmall && colView === 'hodo');
+  panel.classList.toggle('small', roSmall); panel.classList.toggle('hodo-on', !roSmall && colView !== 'height');
   panel.innerHTML =
     `<div class="ro-bar"><button class="ro-sum" aria-expanded="${!roSmall}" aria-label="${roSmall ? 'Show everything' : 'Shrink'}"><span class="ro-line">${sum}</span><span class="ro-chev">${roSmall ? '▴' : '▾'}</span></button>` +
     `<button class="ro-x" aria-label="Close">✕</button></div>` +
@@ -1517,7 +1598,7 @@ function readGeo(geo) {
   panel.hidden = false;
   document.getElementById('stage').classList.add('reading');
   applyHighlightClasses();
-  if (lastClickLon !== geo.lon || lastClickLat !== geo.lat) isoDirty = true;          // the ring moves to the new spot
+  if (lastClickLon !== geo.lon || lastClickLat !== geo.lat) { isoDirty = true; skewTouch = null; }          // the ring moves to the new spot
   lastClickLon = geo.lon; lastClickLat = geo.lat; roFt = ft; roAt = performance.now();
   if (roSmall) return;                                    // the bar doesn't need the rest of the column, so it doesn't load it
   const fill = () => { const slot = document.getElementById('vpSlot'); if (slot) slot.innerHTML = columnPanel(geo.lon, geo.lat); };
@@ -1525,6 +1606,25 @@ function readGeo(geo) {
   if (need.every((k) => columns.get(k) && columns.get(k).frame)) { fill(); panel.scrollTop = was; return; }
   fill();
   loadColumns(need).then(() => { if (lastClickLon === geo.lon && lastClickLat === geo.lat && !roSmall) fill(); });
+}
+// GFS and the euro at one point, one level, one time: each one's own numbers, and how far apart they are.
+function modelsRead(geo, loc) {
+  const [A, B] = layers, a = A.field.sample(geo.lon, geo.lat, ft), at = ftOf(B), hz = (L) => `${L.field.cycleISO.slice(11, 13)}z`;
+  const head = `<div class="ro-h">${loc} · ${lvlLabel(A.level)}</div>` + cityLine(geo.lon, geo.lat) + row(`GFS <span class="dim">${hz(A)}</span>`, a, `rgba(${MODEL_RGB.lower},.95)`, 'lower');
+  if (at === null) return { sum: `<b>${mphFrom(a)}</b> <span class="dim">GFS</span>`, body: head + `<div class="ro-note">The euro's ${hz(B)} run doesn't reach this hour.</div>` };
+  const b = B.field.sample(geo.lon, geo.lat, at), off = msToMph(Math.hypot(b.u - a.u, b.v - a.v));
+  const cell = (x, m) => `<b style="color:rgba(${MODEL_RGB[m]},.98)">${x}</b>`, line = (name, p, q, d) => `<div class="ro-row mdl"><span>${name}</span>${cell(p, 'lower')} ${cell(q, 'upper')} <span class="dim">${d}</span></div>`;
+  const sign = (x, n, unit) => (Math.abs(x) < 0.5 * Math.pow(10, -n) ? 'same' : `euro ${x > 0 ? '+' : '−'}${Math.abs(x).toFixed(n)}${unit}`);
+  let more = '';
+  if (a.t !== undefined && b.t !== undefined) more += line('temp', cToF(a.t).toFixed(0) + '°F', cToF(b.t).toFixed(0) + '°F', sign(Math.round(cToF(b.t)) - Math.round(cToF(a.t)), 0, '°'));
+  if (A.level === 'surface' && a.mslp !== undefined && b.mslp !== undefined) more += line('pressure', hpaToInHg(a.mslp).toFixed(2), hpaToInHg(b.mslp).toFixed(2), sign(hpaToInHg(b.mslp) - hpaToInHg(a.mslp), 2, ' inHg'));
+  if (A.level !== 'surface' && a.hgt !== undefined && b.hgt !== undefined) more += line('height', feet(mToFt(a.hgt)).replace(' ft', ''), feet(mToFt(b.hgt)), sign(Math.round(mToFt(b.hgt) / 10) * 10 - Math.round(mToFt(a.hgt) / 10) * 10, 0, ' ft'));
+  return {
+    sum: `<span class="dim">GFS</span> <b>${mphFrom(a)}</b> <span class="dim">euro</span> <b>${mphFrom(b)}</b>`,
+    body: head + row(`euro <span class="dim">${hz(B)}</span>`, b, `rgba(${MODEL_RGB.upper},.98)`, 'upper') +
+      `<div class="ro-row shear"><span>apart</span><b>${off.toFixed(0)} mph</b> <span class="dim">between the two winds</span></div>` + more +
+      `<div class="ro-hint">tap a row to highlight that flow on the globe</div>`,
+  };
 }
 // A ring where the point is.
 function drawPin() {
@@ -1538,22 +1638,23 @@ function drawPin() {
 }
 // The column of air at a point: every level's wind, temperature and real height, from one small file
 // per 3 forecast hours. Only the two around the playhead are loaded.
-const columns = new Map();                                // 'run:hour' -> { frame } | { why } | { busy }
-const runOf = () => { const pf = primary(); return pf && pf.cycleISO ? pf.cycleISO.replace(/\D/g, '').slice(0, 10) : ''; };
+const columns = new Map();                                // 'kind:run:hour' -> { frame } | { why } | { busy }
+const runOf = () => { const pf = primary(); return pf && layers[0].model !== 'euro' && pf.cycleISO ? pf.cycleISO.replace(/\D/g, '').slice(0, 10) : ''; };
 function columnNeeds() {
-  const pf = primary(); if (!pf) return [];
+  const pf = primary(); if (!pf || !runOf()) return [];
   const h = ftToFhour(pf, ft), a = Math.min(48, Math.floor(h / 3 + 1e-6) * 3), b = Math.min(48, a + 3), run = runOf();
-  return (h - a < 1e-3 ? [a] : [a, b]).concat(0).filter((x, i, l) => l.indexOf(x) === i).map((x) => `${run}:${x}`);   // hour 0 carries the ground's height
+  const hrs = h - a < 1e-3 || a === b ? [a] : [a, b], of = (kind, l) => l.filter((x, i) => l.indexOf(x) === i).map((x) => `${kind}:${run}:${x}`);
+  return of('column', hrs.concat(0)).concat(colView === 'skew' ? of('sounding', hrs) : []);   // hour 0 carries the ground's height
 }
 async function loadColumns(need) {
   await Promise.all(need.map(async (k) => {
     const have = columns.get(k);
     if (have && (have.frame || have.busy)) return have.busy;
-    const [run, h] = k.split(':');
+    const [kind, run, h] = k.split(':');
     const e = {}; columns.set(k, e);
-    e.busy = RG_API.column(run, Number(h)).then((frame) => { e.frame = frame; }, (x) => { e.why = x.message; }).finally(() => { e.busy = null; });
+    e.busy = RG_API.column(run, Number(h), kind).then((frame) => { e.frame = frame; }, (x) => { e.why = x.message; }).finally(() => { e.busy = null; });
     await e.busy;
-    for (const old of columns.keys()) { if (columns.size <= 8) break; if (!need.includes(old) && !old.endsWith(':0')) columns.delete(old); }
+    for (const old of columns.keys()) { if (columns.size <= 10) break; if (!need.includes(old) && !old.endsWith(':0')) columns.delete(old); }
   }));
 }
 const mToFt = (m) => m * 3.28084;
@@ -1565,28 +1666,63 @@ function columnAt(lon, lat) {
   const need = columnNeeds(), run = runOf(), got = need.map((k) => columns.get(k));
   const why = got.find((g) => g && g.why); if (why) return why.why;
   if (got.some((g) => !g || !g.frame)) return null;
-  const h = ftToFhour(pf, ft), a = Math.min(48, Math.floor(h / 3 + 1e-6) * 3), A = columns.get(`${run}:${a}`).frame, e = columns.get(`${run}:${Math.min(48, a + 3)}`);
-  const B = h - a < 1e-3 || !e || !e.frame ? A : e.frame, t = B === A ? 0 : (h - a) / 3, G = columns.get(`${run}:0`).frame;
+  const h = ftToFhour(pf, ft), a = Math.min(48, Math.floor(h / 3 + 1e-6) * 3), A = columns.get(`column:${run}:${a}`).frame, e = columns.get(`column:${run}:${Math.min(48, a + 3)}`);
+  const B = h - a < 1e-3 || !e || !e.frame ? A : e.frame, t = B === A ? 0 : (h - a) / 3, G = columns.get(`column:${run}:0`).frame;
   const L = ((lon % 360) + 360) % 360, x0 = Math.floor(L), x1 = (x0 + 1) % 360, fx = L - x0, yy = 90 - lat, y0 = Math.min(179, Math.floor(yy)), fy = yy - y0;
   const one = (p) => { const r0 = y0 * 360, r1 = r0 + 360; return (p[r0 + x0] * (1 - fx) + p[r0 + x1] * fx) * (1 - fy) + (p[r1 + x0] * (1 - fx) + p[r1 + x1] * fx) * fy; };
   const val = (k) => one(A[k]) * (1 - t) + one(B[k]) * t;
+  if (colView === 'skew') skewAir = soundingAt(run, a, t, one);
   const ground = G['e:sfc'] ? Math.max(0, mToFt(one(G['e:sfc']))) : 0;
   return COL.map(([key, color]) => {
     let u = val('u:' + key), v = val('v:' + key), tc = val('t:' + key);
-    const shown = layers.find((x) => x.level === (key === 'sfc' ? 'surface' : key + 'hPa'));
+    const shown = layers.find((x) => x.model !== 'euro' && x.level === (key === 'sfc' ? 'surface' : key + 'hPa'));
     if (shown) { const w = shown.field.sample(lon, lat, ft); u = w.u; v = w.v; if (w.t !== undefined) tc = w.t; }      // what's on the globe and what's in the chart are one number
     const at = key === 'sfc' ? ground : mToFt(val('h:' + key));
     return { key, color, lab: key === 'sfc' ? 'ground' : key + ' mb', at, u, v, t: tc, mph: msToMph(Math.hypot(u, v)), from: windFrom(u, v), under: key !== 'sfc' && at < ground - 30, ground };
   });
 }
-let colView = 'height', pair = ['sfc', '500'];
-try { colView = localStorage.getItem('rgmeteo-column') === 'hodo' ? 'hodo' : 'height'; } catch (_) { /* private window */ }
+let colView = 'height', pair = ['sfc', '500'], skewAir = null, skewTouch = null;
+try { const k = localStorage.getItem('rgmeteo-column'); if (k === 'hodo' || k === 'skew') colView = k; } catch (_) { /* private window */ }
 function columnPanel(lon, lat) {
+  if (primary() && !runOf()) return "<div class=\"vp\"><div class=\"ro-note\">The charts here are GFS's, and GFS isn't fetching right now.</div></div>";
   const rows = columnAt(lon, lat);
-  const tabs = `<div class="vp-tabs"><button class="vp-tab${colView === 'height' ? ' on' : ''}" data-col="height">Wind by height</button><button class="vp-tab${colView === 'hodo' ? ' on' : ''}" data-col="hodo">Hodograph</button></div>`;
+  const tabs = `${models() ? '<div class="vp-h">these charts are GFS</div>' : ''}<div class="vp-tabs"><button class="vp-tab${colView === 'height' ? ' on' : ''}" data-col="height">Wind by height</button><button class="vp-tab${colView === 'hodo' ? ' on' : ''}" data-col="hodo">Hodograph</button><button class="vp-tab${colView === 'skew' ? ' on' : ''}" data-col="skew">Skew-T</button></div>`;
   if (rows === null) return `<div class="vp">${tabs}<div class="ro-note">Loading the column…</div></div>`;
   if (typeof rows === 'string') return `<div class="vp">${tabs}<div class="vp-miss">The column isn't fetching. ${esc(rows)} <button class="ctl" data-col="again">Try again</button></div></div>`;
-  return `<div class="vp">${tabs}${colView === 'hodo' ? hodograph(rows) : heightChart(rows)}</div>`;
+  return `<div class="vp">${tabs}${colView === 'hodo' ? hodograph(rows) : colView === 'skew' ? skewPanel(rows) : heightChart(rows)}</div>`;
+}
+// The air at a point for the Skew-T, ground up: { p, t, td }.
+function soundingAt(run, a, t, one) {
+  const A = columns.get(`sounding:${run}:${a}`).frame, e = columns.get(`sounding:${run}:${Math.min(48, a + 3)}`), B = t && e && e.frame ? e.frame : A, q = B === A ? 0 : t;
+  const val = (k) => one(A[k]) * (1 - q) + one(B[k]) * q, ps = val('p:sfc'), air = [{ p: ps, t: val('t:sfc'), td: Math.min(val('t:sfc'), val('d:sfc')) }];
+  for (const p of [1000, 950, 925, 900, 850, 800, 750, 700, 650, 600, 550, 500, 450, 400, 350, 300, 250, 200, 150]) {
+    if (p > ps - 3) continue;                               // under the ground here
+    const tc = val('t:' + p);
+    air.push({ p, t: tc, td: Math.min(tc, rgSkew.dewFrom(tc, val('r:' + p))) });
+  }
+  return air;
+}
+// Feet for any pressure, from the real heights of the levels on both sides of it.
+function feetAt(rows, p) {
+  const l = rows.filter((r) => r.key !== 'sfc' && !r.under).map((r) => [Number(r.key), r.at]).concat([[skewAir[0].p, rows[rows.length - 1].at]]).sort((x, z) => z[0] - x[0]);
+  let i = 1; while (i < l.length - 1 && l[i][0] > p) i++;
+  const [p0, h0] = l[i - 1], [p1, h1] = l[i];
+  return h0 + (h1 - h0) * Math.log(p0 / p) / Math.log(p0 / p1);
+}
+function skewPanel(rows) {
+  if (!skewAir || skewAir.length < 4) return '<div class="ro-note">Loading the column…</div>';
+  const s = rgSkew.lift(skewAir), marks = rows.filter((r) => !r.under).reverse().map((r) => ({ p: r.key === 'sfc' ? skewAir[0].p : Number(r.key), ft: r.at, u: r.u, v: r.v, color: r.color }));
+  const ft2 = (p) => feet(Math.max(0, feetAt(rows, p))), F2 = (c) => rgSkew.f(c).toFixed(0) + '°F';
+  let say;
+  if (skewTouch && skewTouch <= skewAir[0].p) {
+    const r = s.rows.reduce((x, z) => (Math.abs(z.p - skewTouch) < Math.abs(x.p - skewTouch) ? z : x));
+    say = `<div><b>${r.p.toFixed(0)} mb</b> <span class="dim">${ft2(r.p)}</span></div><div><b class="sk-ct">${F2(r.t)}</b> <span class="dim">dew point</span> <b class="sk-cd">${F2(r.td)}</b> <span class="dim">lifted air</span> <b>${F2(r.tp)}</b></div>`;
+  } else {
+    say = `<div><span class="dim">ground</span> <b class="sk-ct">${F2(skewAir[0].t)}</b> <span class="dim">dew point</span> <b class="sk-cd">${F2(skewAir[0].td)}</b></div>` +
+      `<div><span class="dim">cloud base</span> <b>${ft2(s.lcl)}</b>${s.lfc ? ` <span class="dim">free rise</span> <b>${ft2(s.lfc)}</b> <span class="dim">top</span> <b>${ft2(s.el)}</b>` : ''}</div>` +
+      `<div><span class="dim">CAPE</span> <b class="sk-ce">${s.cape.toLocaleString('en-US')}</b> <span class="dim">CIN</span> <b class="sk-ci">${s.cin}</b> <span class="dim">J/kg, bottom 25 mb lifted</span></div>`;
+  }
+  return `<div class="hodo-say">${say}</div>${rgSkew.draw(s, marks, skewTouch)}<div class="ro-hint">drag on the chart to read any height · red is temperature, green is dew point, dashed is the air if it's lifted</div>`;
 }
 // Drawn to scale: up the side is feet above sea level, and each level sits where it really is here,
 // right now. A level that's under the ground here isn't real air, so it's marked and gets no wind.

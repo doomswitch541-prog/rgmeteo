@@ -149,17 +149,38 @@ async function fetchColumnTwice(cycle, fhour) {
   try { return await fetchColumn(cycle, fhour); }
   catch (_) { return fetchColumn(cycle, fhour); }
 }
+// The sounding at one forecast hour, for the Skew-T: temperature and humidity at 19 levels, and the
+// ground's own pressure, temperature and dew point. Keys 't:850', 'r:850', 'p:sfc' (mb), 't:sfc', 'd:sfc'.
+const SOUND = [1000, 950, 925, 900, 850, 800, 750, 700, 650, 600, 550, 500, 450, 400, 350, 300, 250, 200, 150];
+async function fetchSounding(cycle, fhour) {
+  const r = await httpsGet(filterUrl({ cycleDate: cycle.cycleDate, cycleHour: cycle.cycleHour, fhour, vars: ['TMP', 'RH', 'DPT', 'PRES'], levs: ['2_m_above_ground', 'surface', ...SOUND.map((p) => p + '_mb')] }));
+  if (r.code !== 200) throw Object.assign(fail('RG_HTTP', `sounding hour ${fhour}`), { http: r.code });
+  if (!isGrib(r)) throw fail('RG_NOTGRIB', `sounding hour ${fhour}`);
+  const msgs = grib.decodeAll(r.buf), out = {};
+  const put = (key, cat, num, type, val, off, scale) => {
+    const m = msgs.find((x) => x.header.paramCategory === cat && x.header.paramNumber === num && x.header.surfType1 === type && (val === undefined || x.header.surfVal1 === val));
+    if (!m) throw fail('RG_PLAIN', `NOAA's sounding for hour ${fhour} came without ${key}.`);
+    out[key] = regrid(m, off, scale).data;
+  };
+  put('p:sfc', 3, 0, 1, undefined, 0, 0.01); put('t:sfc', 0, 0, 103, 2, -273.15); put('d:sfc', 0, 6, 103, 2, -273.15);
+  for (const p of SOUND) { put('t:' + p, 0, 0, 100, p * 100, -273.15); put('r:' + p, 1, 1, 100, p * 100); }
+  return out;
+}
+async function fetchSoundingTwice(cycle, fhour) {
+  try { return await fetchSounding(cycle, fhour); }
+  catch (_) { return fetchSounding(cycle, fhour); }
+}
 // For the local server: one hour's column of the run the page is on, packed small. Kept in memory for that run only.
 const columns = new Map();
-async function getColumn(run, fhour) {
+async function getColumn(run, fhour, kind = 'column') {
   if (!COLUMN_HOURS.includes(fhour)) return null;
   try {
     const c = await currentCycle(), now = c.cycleDate + pad(c.cycleHour);
     if (run !== now) return null;
-    const key = now + ':' + fhour;
+    const key = `${now}:${kind}:${fhour}`;
     if (!columns.has(key)) {
       for (const k of columns.keys()) if (!k.startsWith(now)) columns.delete(k);
-      const p = fetchColumnTwice(c, fhour).then((fr) => pack(fr, outHeader()));
+      const p = (kind === 'sounding' ? fetchSoundingTwice : fetchColumnTwice)(c, fhour).then((fr) => pack(fr, outHeader()));
       p.catch(() => columns.delete(key));
       columns.set(key, p);
     }
@@ -265,4 +286,4 @@ async function getField(level, hours = DEFAULT_HOURS) {
     throw Object.assign(new Error(`GFS ${level} isn't fetching. ${miss.reason}`), { miss });
   }
 }
-module.exports = { getField, LEVELS, state, getColumn, latestCycle, fetchFrameTwice, fetchColumnTwice, fhoursFor, outHeader, COLUMN_HOURS };   // the last six are for the GitHub wind builder
+module.exports = { getField, LEVELS, state, getColumn, latestCycle, fetchFrameTwice, fetchColumnTwice, fetchSoundingTwice, fhoursFor, outHeader, COLUMN_HOURS };   // the last seven are for the GitHub wind builder

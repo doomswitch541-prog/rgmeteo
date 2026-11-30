@@ -1,4 +1,5 @@
-/* rgmeteo — reads one small wind file (lib/windpack.js made it) back into a frame of arrays. */
+/* rgmeteo — reads one small wind file (lib/windpack.js made it) back into a frame of arrays, and
+ * says which of the euro's hours cover a stretch of time. */
 window.rgUnpackWind = async function rgUnpackWind(blob) {
   const b = new Uint8Array(await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
   const hl = new DataView(b.buffer).getUint32(0, true), head = JSON.parse(new TextDecoder().decode(b.subarray(4, 4 + hl)));
@@ -20,4 +21,12 @@ window.rgUnpackWind = async function rgUnpackWind(blob) {
     frame[k] = out;
   });
   return frame;
+};
+// The euro starts at a different hour than GFS, so its hours get picked by the real time they're for.
+// t0 and t1 are GFS's first and last hour; step = how many hours apart.
+window.rgEuroHours = (cycleISO, hours, t0, t1, step) => {
+  const c = Date.parse(cycleISO), a = (t0 - c) / 3600e3, b = (t1 - c) / 3600e3;
+  const got = hours.filter((h) => h >= a && h <= b && (h - a) % step === 0);
+  if (!got.length) throw new Error("The euro's newest run doesn't reach these hours.");
+  return got;
 };

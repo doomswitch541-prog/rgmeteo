@@ -60,13 +60,17 @@ function pressureCenters(field, header, opts) {
   const { nx, ny, lo1, la1, dx, dy } = header;
   const V = (i, j) => field[j * nx + (((i % nx) + nx) % nx)];
   const win = Math.max(4, Math.round(7 / Math.max(0.5, dx)));   // ~7° window regardless of grid res
-  const cands = [];
+  const NEXT = [-1, 0, 1, 0, 0, -1, 0, 1, -1, -1, 1, 1, -1, 1, 1, -1], cands = [];
   for (let j = win; j < ny - win; j++) {
     for (let i = 0; i < nx; i++) {
       const c = V(i, j); if (!isFinite(c)) continue;
+      // Most spots have something higher and something lower right next to them, so look there first.
+      let up = false, down = false;
+      for (let k = 0; k < 8 && !(up && down); k++) { const n = V(i + NEXT[k * 2], j + NEXT[k * 2 + 1]); if (n >= c) up = true; if (n <= c) down = true; }
+      if (up && down) continue;
       let isMax = true, isMin = true, sum = 0, cnt = 0;
       for (let dj = -win; dj <= win && (isMax || isMin); dj++)
-        for (let di = -win; di <= win; di++) {
+        for (let di = -win; di <= win && (isMax || isMin); di++) {
           if (!di && !dj) continue;
           const n = V(i + di, j + dj); sum += n; cnt++;
           if (n >= c) isMax = false; if (n <= c) isMin = false;
