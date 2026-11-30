@@ -105,7 +105,7 @@ class ParticleField {
   // cap (not R*0.3, which grows with zoom and let wrap-segments through as streaks when
   // zoomed in) — normal per-frame motion is only a few px even at max zoom, so 50px is safe.
   drawTrails(ctx, globe, mode, boost) {
-    const core = (mode === 'upper' ? 1.3 : 1.1) * (boost ? 1.7 : 1);
+    const core = (mode === 'upper' ? 1.3 : 1.1) * (boost ? 1.3 : 1);
     const maxSeg = Math.min(globe.R * 0.3, 50);
     const NB = 8, maxS = this.top || (mode === 'lower' ? 25 : 60);   // the speed that's drawn brightest; a higher layer underneath gets the higher scale
     const halo = new Path2D();

@@ -36,7 +36,7 @@ jobs:
         run: node builder/make-wind.cjs out/wind
       - name: Gather the page
         run: |
-          cp -r index.html webgl.html manifest.webmanifest styles.css js geo icons .nojekyll out/
+          cp -r index.html webgl.html manifest.webmanifest styles.css js geo icons img .nojekyll out/
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:

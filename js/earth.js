@@ -56,7 +56,7 @@ const Earth = {
     return out;
   },
   // Fill land + stroke coastlines for the currently-facing hemisphere.
-  draw(ctx, globe) {
+  draw(ctx, globe, paint = true) {                          // paint = false: just find the shapes, for coast()
     if (!this.ready) return;
     const { cx, cy, R } = globe;
     const sx = v => cx + R * v.x, sy = v => cy - R * v.y;
@@ -86,7 +86,7 @@ const Earth = {
       ctx.closePath();
     }
     ctx.fillStyle = '#16242e';                         // land, a touch above the ocean value
-    ctx.fill('evenodd');
+    if (paint) ctx.fill('evenodd');
     ctx.restore();
   },
   // The coast of what draw() just filled, as one path: the real coastline only, not the horizon.

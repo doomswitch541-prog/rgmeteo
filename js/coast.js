@@ -211,7 +211,7 @@ window.rgFine = (function () {
         if (d > V.out + p.far + 0.01 || d + p.far > Math.PI / 2) continue;   // one that's on the horizon is too thin to see
         closed(path, p.v, V, true);
       }
-      ctx.fillStyle = style; ctx.fill(path, 'evenodd');
+      if (style) { ctx.fillStyle = style; ctx.fill(path, 'evenodd'); }   // no style: just the shores
       return path;
     },
     paths(globe, w, h) {

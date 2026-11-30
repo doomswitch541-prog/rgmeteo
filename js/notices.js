@@ -51,6 +51,14 @@
     clear(key) { if (items.delete(key)) render(); },
     has(key) { return items.has(key); },
   };
+  // A picture that's kept with the page, unpacked. Same plain words when it can't be had.
+  window.rgImage = async function rgImage(url, what) {
+    let r;
+    try { r = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
+    catch (_) { throw new Error(`${what} couldn't be reached from this device.`); }
+    if (!r.ok) throw new Error(`${what} answered with error ${r.status}.`);
+    try { return await createImageBitmap(await r.blob()); } catch (_) { throw new Error(`${what} came through damaged.`); }
+  };
   window.rgJSON = async function rgJSON(url, what) {
     let r;
     const local = url.startsWith('/');

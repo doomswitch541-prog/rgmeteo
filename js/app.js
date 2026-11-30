@@ -171,6 +171,7 @@ async function boot() {
   if (glMode) { syncGL(); if (glGlobe) glGlobe.render(); }
   else { drawBase(); baseDirty = false; setInterval(() => { baseDirty = true; }, 60000); }  // advance the canvas terminator each minute
   requestAnimationFrame(loop);
+  wantGround();
   if (!glMode) rgFine.loadLakes().then(() => { baseDirty = true; }).catch(e => { mapMissing('lakes'); console.error('lakes load', e); });
   if (!glMode) Earth.load().then(() => { baseDirty = true; }).catch(e => { mapMissing('land'); console.error('earth load', e); });
   rebuildLayers().then(warmup).catch(e => {
@@ -193,6 +194,14 @@ function wantFine() {
   rgFine.load().then(() => { if (glGlobe) glGlobe.fineLand(rgFine.rings, rgFine.lakeRings); baseDirty = true; isoDirty = true; })
     .catch((e) => { mapMissing('close-up coasts'); console.error('fine map', e); });
 }
+// Land color and city lights, once the weather is up.
+let showLand = true, showLights = true;
+function wantGround() {
+  rgGround.load(picSize()).then(() => { if (glGlobe) { glGlobe.setGround(rgGround.data, rgGround.w, rgGround.h); rgGround.data = null; } baseDirty = true; })
+    .catch((e) => { mapMissing('land color'); console.error('ground', e); });
+}
+const landOn = () => showLand && rgGround.ready && overlay !== 'temp' && overlay !== 'vapor';      // those cover everything
+const lightsOn = () => showLights && rgGround.ready && !SCALAR[overlay] && overlay !== 'vapor';
 async function loadGLMap() {
   try { for (const name of await glGlobe.loadLand()) mapMissing(name); isoDirty = true; }
   catch (e) { mapMissing('land'); console.warn('land/borders load', e); }
@@ -535,8 +544,11 @@ function drawPressureCenters({ cfg, field, centers, color, under }) {
     isoCtx.lineWidth = hw; isoCtx.strokeStyle = 'rgba(4,10,16,0.9)'; isoCtx.strokeText(text, x, y);
     isoCtx.fillStyle = fill; isoCtx.fillText(text, x, y);
   };
+  const room = [];                                          // strongest first; one that would land on another sits out until there's room
   for (const c of centers) {
     const q = globe.project(c.lon, c.lat); if (!q.visible) continue;
+    if (q.x < -40 || q.x > W + 40 || q.y < -40 || q.y > H + 40 || room.some((p) => Math.abs(p[0] - q.x) < 34 && Math.abs(p[1] - q.y) < 46)) continue;
+    room.push([q.x, q.y]);
     const isH = c.type === 'H';
     if (color) {
       const sx = q.x + (under ? -17 : 17);                  // GFS on the left of its dot, the euro on the right
@@ -679,7 +691,7 @@ function drawPictures() {
   const { cx, cy, R } = globe;
   const x0 = Math.max(0, cx - R), y0 = Math.max(0, cy - R), w = Math.min(W, cx + R) - x0, h = Math.min(H, cy + R) - y0;
   if (w < 2 || h < 2) return;
-  const cap = moving || playing ? 70000 : lowPower ? 260000 : 620000;
+  const cap = moving ? 70000 : playing ? (lowPower ? 80000 : 200000) : lowPower ? 260000 : 620000;
   const s = Math.min(1.5, Math.sqrt(cap / (w * h))), bw = Math.max(2, Math.round(w * s)), bh = Math.max(2, Math.round(h * s));
   const key = [globe.lon0, globe.lat0, R, cx, cy, bw, bh, W, H].join();
   if (!_pv || _pv.key !== key) {                          // where every pixel is on the earth; kept until the view moves
@@ -858,7 +870,7 @@ function layerCount() {
 function viewBox() {
   const hx = W / 2 / globe.R, hy = H / 2 / globe.R;
   if (hx >= 0.97 || hy >= 1.25) { if (hx >= 0.97 && hy >= 0.97) return null; }
-  const h = Math.min(180, 2 * Math.asin(Math.min(1, hy)) * R2D * 1.2);
+  const h = Math.min(180, 2 * Math.asin(Math.min(1, hx > 0.6 ? Math.hypot(hx, hy) : hy)) * R2D * 1.2);   // a wide view: the corners reach further than the middle of the edge
   const far = Math.min(80, Math.abs(globe.lat0) + h / 2);
   const w = Math.min(360, 2 * Math.asin(Math.min(1, hx)) * R2D * 1.2 / Math.max(0.2, Math.cos(far * D2R)));
   return { lon: globe.lon0, lat: globe.lat0, w, h };
@@ -940,6 +952,33 @@ function warmup() {
   rgFadeFx(fxCtx, W, H);
   for (const L of layers) L.field.drawTrails(fxCtx, globe, L.mode);
 }
+/* ---- what play runs through, in real time ---- */
+// Radar, vapor and clouds: the last 3 hours of what's been scanned, ending on the newest one. Without
+// them: from the first hour of the run, which is hours ago, out to the end of the range.
+const PIC_BACK = 3 * 3600e3, PIC_PACE = 12 * 60e3 / 60;     // pictures go by at 12 minutes a second at 1×
+let holdTill = 0;
+function loopSpan() {
+  const pf = primary(); if (!pf || !pf.cycleISO) return null;
+  const c = Date.parse(pf.cycleISO), a = c + pf.fhours[0] * 3600e3, b = c + pf.fhours[pf.fhours.length - 1] * 3600e3;
+  const w = PIC_SAY[overlay] && pics[overlay] && pics[overlay].window();
+  if (w) { const from = Math.max(a, w.t0, w.t1 - PIC_BACK), to = Math.min(b, w.t1); if (to - from > 20 * 60e3) return { a: from, b: to, pics: true }; }
+  return { a, b, pics: false };
+}
+function setPlayhead(ms) { const pf = primary(); ft = fhourToFt(pf, (ms - Date.parse(pf.cycleISO)) / 3600e3); }
+function stepClock(beat) {
+  const s = loopSpan(); if (!s) return;
+  if (holdTill) { if (performance.now() < holdTill) return; holdTill = 0; setPlayhead(s.a); return; }   // a breath on the last one, then back to the start
+  const t = playheadMs();
+  if (t < s.a - 90e3 || t > s.b + 90e3) { setPlayhead(s.a); return; }
+  if (s.pics) setPlayhead(t + PIC_PACE * LOOP_MUL[loopIdx] * beat); else ft += BASE_FT * LOOP_MUL[loopIdx] * beat;
+  if (playheadMs() >= s.b || ft >= primary().nFrames - 1) { setPlayhead(s.b); holdTill = performance.now() + 1500; }
+}
+// Pressing play starts in the past, unless the playhead was put somewhere on purpose: then it goes on from there.
+function startLoop() {
+  holdTill = 0;
+  const s = loopSpan(), t = playheadMs();
+  if (s && (t < s.a || t >= s.b - 60e3 || Math.abs(t - Date.now()) < 20 * 60e3)) { setPlayhead(s.a); clearFx(); }
+}
 /* ---- animation loop ---- */
 let baseAt = 0;
 function loop(ts) {
@@ -949,13 +988,13 @@ function loop(ts) {
   if (++qTick >= 45) { qTick = 0; adaptQuality(); deviceLine(); }   // re-tune particle budget a couple times a second
   glide(ts);
   const pf = primary();
-  if (playing && !scrubbing && pf) { ft += BASE_FT * LOOP_MUL[loopIdx] * beat; if (ft > pf.nFrames - 1) ft = 0; }   // last hour, then back to the first
+  if (playing && !scrubbing && pf) stepClock(beat);
   if (!glMode && pf && pf.nFrames) {                        // Flow: repaint the globe when the color map or the sun has moved enough to see
     const { f0, t } = hoursAround(pf), k = (SCALAR[overlay] ? f0 + quarter(t) : 0) + ':' + Math.floor(playheadMs() / 600e3);
     if (k !== canvasOvFrame && performance.now() - baseAt > 120) { canvasOvFrame = k; baseDirty = true; }
   }
   syncPictures();                                          // radar / vapor / clouds at the playhead, both pages
-  if (moving && performance.now() - movedAt > 160) { moving = false; isoDirty = true; if (flowPic) baseDirty = true; }   // at rest: redraw sharp
+  if (moving && performance.now() - movedAt > 160) { moving = false; isoDirty = true; if (flowPic || rgGround.ready) baseDirty = true; }   // at rest: redraw sharp
   if (glMode) {                                            // WebGL sphere: redraw every frame (day/night live)
     if (glGlobe) { glGlobe.time = playheadMs(); updateGLOverlay(); glGlobe.render(); }
   } else if (baseDirty) { drawBase(); baseDirty = false; baseAt = performance.now(); }   // canvas sphere: redraw on change
@@ -1021,17 +1060,27 @@ function drawBase() {
   const g = baseCtx.createRadialGradient(cx - R * 0.3, cy - R * 0.3, R * 0.2, cx, cy, R);
   g.addColorStop(0, '#123243'); g.addColorStop(1, '#08131c');   // lit ocean (brighter, GL-parity)
   baseCtx.beginPath(); baseCtx.arc(cx, cy, R, 0, 2 * Math.PI); baseCtx.fillStyle = g; baseCtx.fill();
-  const fine = fineOn();
-  if (fine) rgFine.fill(baseCtx, globe, W, H, '#16242e'); else Earth.draw(baseCtx, globe);
-  const shores = rgFine.lakes(baseCtx, globe, W, H, g, fine);
+  const fine = fineOn(), land = landOn(), lights = lightsOn(), ss = subsolar(new Date(playheadMs())), cs = Math.cos(ss.lat * D2R);
+  const gr = land || lights ? rgGround.paint(globe, W, H, moving ? (lowPower ? 36000 : 60000) : playing ? (lowPower ? 80000 : 180000) : lowPower ? 220000 : 520000,
+    [cs * Math.sin(ss.lon * D2R), Math.sin(ss.lat * D2R), cs * Math.cos(ss.lon * D2R)], moving) : null;
+  const lay = (cv, how) => {
+    baseCtx.save();
+    baseCtx.beginPath(); baseCtx.arc(cx, cy, R, 0, 2 * Math.PI); baseCtx.clip();
+    baseCtx.globalCompositeOperation = how; baseCtx.imageSmoothingEnabled = true;
+    baseCtx.drawImage(cv, gr.x, gr.y, gr.w, gr.h);
+    baseCtx.restore();
+  };
+  if (land && gr) lay(gr.land, 'source-over');
+  if (!fine) Earth.draw(baseCtx, globe, !land); else if (!land) rgFine.fill(baseCtx, globe, W, H, '#16242e');
+  const shores = rgFine.lakes(baseCtx, globe, W, H, land ? null : g, fine);
   drawGraticule();
   if (SCALAR[overlay]) drawScalarOverlay();     // real temp/CAPE/wind color over land+ocean (borders draw on top)
-  if (flowPic) { drawDayNight(); drawPictures(); }   // shading goes under pictures, so night doesn't change what they show
+  if (flowPic) { drawDayNight(); if (lights && gr) lay(gr.lights, 'lighter'); drawPictures(); }   // shading goes under pictures, so night doesn't change what they show
   drawCoast(fine, shores);
   drawBorders(fine);
   if (showStates) drawStateBorders(fine);
   if (showRivers) drawRivers();
-  if (!flowPic) drawDayNight();                 // real terminator shading over land+ocean
+  if (!flowPic) { drawDayNight(); if (lights && gr) lay(gr.lights, 'lighter'); }   // real terminator shading over land+ocean, then the lights
   baseCtx.beginPath(); baseCtx.arc(cx, cy, R, 0, 2 * Math.PI);
   baseCtx.strokeStyle = 'rgba(120,150,170,0.35)'; baseCtx.lineWidth = 1; baseCtx.stroke();
 }
@@ -1284,6 +1333,8 @@ function buildLayersMenu() {
     bases.map(([v, l]) => `<label class="lp-opt"><input type="radio" name="ovbase" value="${v}"${v === 'none' ? ' checked' : ''}><span>${l}</span></label>`).join('') +
     `<div class="lp-h">Lines</div>` +
     `<label class="lp-opt"><input type="checkbox" id="isoChk"><span>Pressure isobars</span></label>` +
+    `<label class="lp-opt"><input type="checkbox" id="landChk" checked><span>Land color</span></label>` +
+    `<label class="lp-opt"><input type="checkbox" id="lightChk" checked><span>City lights</span></label>` +
     `<label class="lp-opt"><input type="checkbox" id="stateChk" checked><span>State borders</span></label>` +
     `<label class="lp-opt"><input type="checkbox" id="riverChk" checked><span>Rivers</span></label>` +
     `<div class="lp-h">Places</div>` +
@@ -1298,6 +1349,8 @@ function buildLayersMenu() {
   document.addEventListener('click', () => { pop.hidden = true; });
   pop.querySelectorAll('input[name=ovbase]').forEach(r => { r.onchange = () => setOverlay(r.value); });
   document.getElementById('isoChk').onchange = (e) => setIsobars(e.target.checked);
+  document.getElementById('landChk').onchange = (e) => { showLand = e.target.checked; if (glGlobe) glGlobe.showGround = showLand; baseDirty = true; };
+  document.getElementById('lightChk').onchange = (e) => { showLights = e.target.checked; if (glGlobe) glGlobe.showLights = showLights; baseDirty = true; };
   document.getElementById('stateChk').onchange = (e) => { showStates = e.target.checked; if (glGlobe) glGlobe.statesOn = showStates; baseDirty = true; };
   document.getElementById('riverChk').onchange = (e) => { showRivers = e.target.checked; if (glGlobe) glGlobe.riversOn = showRivers; baseDirty = true; };
   document.getElementById('cityChk').onchange = (e) => { showCities = e.target.checked; isoDirty = true; };
@@ -1342,10 +1395,12 @@ function updateLayersBtn() {
   if (overlay !== 'none') parts.push(overlay);
   if (isobars) parts.push('isobars');
   if (useGPU) parts.push('GPU');
-  btn.textContent = parts.length ? '☰ ' + parts.join(' + ') : '☰ Layers';
+  btn.textContent = parts.length > 1 ? `☰ ${parts[0]} +${parts.length - 1}` : parts.length ? '☰ ' + parts[0] : '☰ Layers';
+  btn.title = parts.length ? parts.join(', ') : 'Choose map layers';
 }
 function togglePlay() {
   playing = !playing;
+  if (playing && primary()) startLoop();
   document.getElementById('playBtn').textContent = playing ? '❚❚' : '▶';
 }
 function cycleLoop() {
@@ -1395,6 +1450,19 @@ function renderTicks() {
     }
   }
   box.innerHTML = html;
+  markKey = ''; markTimeline();
+}
+// The past is tinted, now has a mark, and when radar or pictures are on the stretch that loops is underlined.
+let markKey = '';
+function markTimeline() {
+  const s = loopSpan(), f = primary(); if (!s) return;
+  const c = Date.parse(f.cycleISO), a = c + f.fhours[0] * 3600e3, b = c + f.fhours[f.fhours.length - 1] * 3600e3, key = [Math.floor(Date.now() / 60e3), a, b, s.pics ? s.a + '-' + s.b : ''].join();
+  if (key === markKey) return;
+  markKey = key;
+  const box = document.getElementById('tlTicks'), at = (t) => clamp((t - a) / (b - a), 0, 1) * 100, now = at(Date.now());
+  for (const e of box.querySelectorAll('.tl-past, .tl-now, .tl-loop')) e.remove();
+  box.insertAdjacentHTML('afterbegin', `<div class="tl-past" style="width:${now}%"></div>` + (now > 0 && now < 100 ? `<div class="tl-now" style="left:${now}%"></div>` : '') +
+    (s.pics ? `<div class="tl-loop" style="left:${at(s.a)}%;width:${at(s.b) - at(s.a)}%"></div>` : ''));
 }
 function wireTimeline() {
   const tl = document.getElementById('timeline');
@@ -1407,12 +1475,13 @@ function wireTimeline() {
     ft = fhourToFt(f, h0 + x * (hEnd - h0));
     clearFx();
   };
-  tl.addEventListener('pointerdown', (e) => { dragging = true; scrubbing = true; setFromX(e.clientX); tl.setPointerCapture(e.pointerId); });
+  tl.addEventListener('pointerdown', (e) => { dragging = true; scrubbing = true; holdTill = 0; setFromX(e.clientX); tl.setPointerCapture(e.pointerId); });
   tl.addEventListener('pointermove', (e) => { if (dragging) setFromX(e.clientX); });
   tl.addEventListener('pointerup', () => { dragging = false; scrubbing = false; });
 }
 function updateTime() {
   const f = primary(); if (!f || !f.fhours) return;
+  markTimeline();
   const h0 = f.fhours[0], span = (f.fhours[f.fhours.length - 1] - h0) || 1;
   document.getElementById('tlHead').style.left = (((ftToFhour(f, ft) - h0) / span) * 100) + '%';
   const el = document.getElementById('tlTime');

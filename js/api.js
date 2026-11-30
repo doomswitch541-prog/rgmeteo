@@ -180,9 +180,10 @@ window.RG_API = (function () {
   }
   return {
     door: 'github',
-    copy: 'GitHub 11/30, 12:41 AM',
+    copy: 'GitHub 11/30, 2:27 AM',
     hosts: HOSTS,
     geo: (file, what) => rgJSON(new URL(`../geo/${file}`, SELF).pathname, what),
+    img: (file, what) => rgImage(new URL(`../img/${file}`, SELF).pathname, what),
     wind,
     euro,
     column,

@@ -254,13 +254,26 @@ function savedRun(level, hours) {
   }
   return null;
 }
+// Saved hours of older runs: the newest two runs stay (the second is for when NOAA stops answering), the rest
+// go. Only files this made, in folders named for a run; a folder with anything else in it is left alone.
+function dropOldRuns(now) {
+  let runs;
+  try { runs = fs.readdirSync(DATA_DIR).filter((n) => /^\d{10}$/.test(n) && n !== now).sort().reverse().slice(1); } catch (_) { return; }
+  for (const run of runs) {
+    const dir = path.join(DATA_DIR, run);
+    try {
+      for (const f of fs.readdirSync(dir)) if (/^\w+_[\d.]+deg_f\d{3}\.bin(\.part)?$/.test(f)) fs.unlinkSync(path.join(dir, f));
+      fs.rmdirSync(dir);
+    } catch (_) { /* something else is in there: leave it */ }
+  }
+}
 let cycleCache = null, cycleCachedAt = 0, cycleAsk = null;
 async function currentCycle() {
   if (cycleCache && Date.now() - cycleCachedAt < 30 * 60 * 1000) return cycleCache;
   if (!cycleAsk) {                                          // everyone asking at once shares one check
     cycleAsk = latestCycle()
       .then((c) => {
-        if (!cycleCache || runName(cycleCache) !== runName(c)) packs.clear();
+        if (!cycleCache || runName(cycleCache) !== runName(c)) { packs.clear(); dropOldRuns(runName(c)); }
         cycleCache = c; cycleCachedAt = Date.now();
         return c;
       })

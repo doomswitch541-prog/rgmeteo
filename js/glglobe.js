@@ -9,6 +9,7 @@ const GL_VERT = `
 attribute vec2 p;
 void main(){ gl_Position = vec4(p, 0.0, 1.0); }`;
 const GL_FRAG = `
+#extension GL_OES_standard_derivatives : enable
 precision highp float;
 uniform vec2 res; uniform float R; uniform vec2 center;
 uniform float lon0, lat0;
@@ -25,6 +26,8 @@ uniform vec4 rBox;
 uniform vec4 wMatch;
 uniform float rMarks;
 uniform float statesOn, riversOn;
+uniform sampler2D ground;
+uniform float groundOn, lightsOn;
 uniform float soft;
 const float PI = 3.14159265;
 mat3 camBasis(float lo, float la){
@@ -50,13 +53,24 @@ void main(){
   float lat = asin(clamp(W.y, -1.0, 1.0));
   vec2 tuv = vec2(lon / (2.0*PI) + 0.5, 0.5 - lat / PI);
   float isLand = texture2D(land, tuv).r;
+  vec2 guv = tuv;
+#ifdef GL_OES_standard_derivatives
+  float wrapped = fract(tuv.x + 0.5) - 0.5;
+  if(fwidth(tuv.x) > fwidth(wrapped) + 0.001) guv.x = wrapped;
+#endif
+  vec4 gd = texture2D(ground, guv);
   float diff = clamp(dot(W, normalize(sunDir)), -1.0, 1.0);
   float day = smoothstep(-0.12, 0.25, diff);
   vec3 base = mix(mix(vec3(0.02,0.05,0.09), vec3(0.06,0.22,0.36), day),
                   mix(vec3(0.05,0.08,0.07), vec3(0.20,0.30,0.22), day), isLand);
+  if(groundOn > 0.5){
+    vec3 lit = gd.rgb * mix(1.25, 1.35, isLand), dark = gd.rgb * mix(0.36, 0.34, isLand) + vec3(0.004, 0.008, 0.016);
+    base = mix(dark, lit, day);
+  }
   base += pow(max(diff,0.0), 6.0) * (1.0 - isLand) * 0.25 * vec3(0.6,0.75,0.85);
   base += vec3(0.12,0.30,0.55) * pow(1.0 - nz, 3.0) * 0.8 * max(day, 0.25);
   base += vec3(0.35,0.18,0.08) * exp(-abs(diff)*9.0) * 0.5 * isLand;
+  base += vec3(1.0, 0.80, 0.50) * gd.a * 0.74 * (1.0 - day) * lightsOn;
   if(overlayOn > 0.5){
     vec4 oc = mix(texture2D(tempCol, tuv), texture2D(tempColB, tuv), tempMix);
     vec3 tcol = oc.rgb * (0.4 + 0.6*day);
@@ -106,6 +120,7 @@ class GLGlobe {
     this.cv = canvas;
     this.gl = canvas.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'low-power' });
     if (!this.gl) throw new Error('WebGL not available in this browser');
+    this.derivs = !!this.gl.getExtension('OES_standard_derivatives');
     this.lon0 = -90 * Math.PI / 180;   // start over the Americas / Gulf
     this.lat0 = 22 * Math.PI / 180;
     this.zoom = 1;
@@ -121,6 +136,7 @@ class GLGlobe {
     this.riversOn = true;              // river landmarks (baked in the lines texture)
     this.soft = 1;                     // how much of the lines texture shows (close up the page draws its own)
     this.map = null;                   // the lines themselves, for that
+    this.groundTex = null; this.showGround = this.showLights = true;
     this.landNo = 0;                   // which picture of the land is up: 0 none, 1 whole-globe, 2 close-up
     this._initGL();
   }
@@ -373,11 +389,25 @@ class GLGlobe {
     this.lon0 += dLonDeg * Math.PI / 180;
     this.lat0 = Math.max(-Math.PI / 2 + 0.01, Math.min(Math.PI / 2 - 0.01, this.lat0 + dLatDeg * Math.PI / 180));
   }
+  // The land, sea floor and city lights (js/ground.js). Needs a ninth texture; a chip with only eight keeps the plain colors.
+  setGround(data, w, h) {
+    const gl = this.gl;
+    if (gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) < 9) return;
+    this.groundTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, this.groundTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(data.buffer));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, this.derivs ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    if (this.derivs) gl.generateMipmap(gl.TEXTURE_2D);
+  }
   setZoom(z) { this.zoom = z; }            // app.js keeps it in range
   render() {
     const gl = this.gl, w = this.cv.width, h = this.cv.height;
     const p = this.pic, now = this.time || Date.now();
-    const is = [this.lon0, this.lat0, this.zoom, w, h, this.soft, this.statesOn, this.riversOn, this.landNo, !!this.linesTex, Math.round(now / 60000),
+    const is = [this.lon0, this.lat0, this.zoom, w, h, this.soft, this.statesOn, this.riversOn, this.landNo, !!this.groundTex, this.showGround, this.showLights, !!this.linesTex, Math.round(now / 60000),
       this.overlayOn, this.sc.A.tag, this.sc.B.tag, this.sc.mix.toFixed(3), this.picMode,
       p.world.on, p.world.A.tag, p.world.B.tag, p.world.mix.toFixed(3), p.region.on, p.region.A.tag, p.region.B.tag, p.region.mix.toFixed(3), this.picMatch.map((m) => m.k + ':' + m.c).join()].join();
     if (is === this._was) return;                   // nothing changed: the last picture is still up, and the phone stays cool
@@ -397,6 +427,10 @@ class GLGlobe {
     gl.uniform1f(this.U('soft'), this.soft);
     const ov = (this.overlayOn && this.sc.A.tex && this.sc.B.tex) ? 1 : 0;   // only if data is actually loaded
     gl.uniform1f(this.U('overlayOn'), ov);
+    const bare = !!this.groundTex && this.picMode !== 2;      // water vapor covers everything, so nothing goes under it
+    gl.uniform1f(this.U('groundOn'), bare && this.showGround && !ov ? 1 : 0); gl.uniform1f(this.U('lightsOn'), bare && this.showLights && !ov ? 1 : 0);
+    gl.uniform1i(this.U('ground'), this.groundTex ? 8 : 0);
+    if (this.groundTex) { gl.activeTexture(gl.TEXTURE8); gl.bindTexture(gl.TEXTURE_2D, this.groundTex); }
     gl.uniform1i(this.U('tempCol'), 1); gl.uniform1i(this.U('tempColB'), 7); gl.uniform1f(this.U('tempMix'), this.sc.mix);
     if (ov) {
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.sc.A.tex);
