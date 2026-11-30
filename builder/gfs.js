@@ -16,7 +16,8 @@ const LEVEL_PARAM = {
 const LEVELS = Object.keys(LEVEL_PARAM);
 const DEG = Number(process.env.RGMETEO_RES || 1);          // output grid resolution, degrees
 const DEFAULT_HOURS = Number(process.env.RGMETEO_HOURS || 24);
-const MAX_HOURS = 48;                                       // expand cap (all these fhours are reliably posted)
+const RANGES = [12, 24, 48, 120];                           // what the page offers
+const MAX_HOURS = 120;                                      // a run counts once this hour is up
 // A test override: explicit forecast-hour list.
 const FHOURS_ENV = process.env.RGMETEO_FHOURS
   ? process.env.RGMETEO_FHOURS.split(',').map(s => parseInt(s, 10)).filter(n => !isNaN(n))
@@ -25,11 +26,10 @@ function clampHours(hours) {
   const h = Number(hours);
   return Math.max(6, Math.min(MAX_HOURS, Math.round(Number.isFinite(h) ? h : DEFAULT_HOURS)));
 }
-// forecast-hour set for a requested span: hourly near-term, coarsening as the window grows
-// (like weather apps — dense hourly ticks now, expandable further out).
+// forecast-hour set for a requested span: every hour out to 12, every 3 out to 48, every 6 past that
 function fhoursFor(hours) {
   hours = clampHours(hours);
-  const step = hours <= 12 ? 1 : hours <= 24 ? 3 : 6;
+  const step = hours <= 12 ? 1 : hours <= 48 ? 3 : 6;
   const out = [];
   for (let h = 0; h <= hours; h += step) out.push(h);
   return out;
@@ -132,7 +132,7 @@ async function fetchFrame(cycle, level, fhour) {
 // The whole column of air at one forecast hour: wind, temperature and height at every level below,
 // plus the 10 m wind and 2 m temperature, in one request. Keys are 'u:850', 't:850', 'h:850' (m), 'u:sfc'...
 const COLUMN = [925, 850, 700, 500, 400, 300, 250, 200];
-const COLUMN_HOURS = []; for (let h = 0; h <= MAX_HOURS; h += 3) COLUMN_HOURS.push(h);
+const COLUMN_HOURS = []; for (let h = 0; h <= MAX_HOURS; h += h < 48 ? 3 : 6) COLUMN_HOURS.push(h);
 async function fetchColumn(cycle, fhour) {
   const r = await httpsGet(filterUrl({ cycleDate: cycle.cycleDate, cycleHour: cycle.cycleHour, fhour, vars: ['UGRD', 'VGRD', 'TMP', 'HGT'], levs: ['10_m_above_ground', '2_m_above_ground', ...(fhour === 0 ? ['surface'] : []), ...COLUMN.map((p) => p + '_mb')] }));
   if (r.code !== 200) throw Object.assign(fail('RG_HTTP', `column hour ${fhour}`), { http: r.code });
@@ -196,48 +196,61 @@ async function fetchFrameTwice(cycle, level, fhour) {
   try { return await fetchFrame(cycle, level, fhour); }
   catch (_) { return fetchFrame(cycle, level, fhour); }
 }
-// Fetch all frames for a level+cycle over the given forecast hours (in parallel — polite
-// but fast; NOMADS handles a handful of concurrent subset requests fine).
-async function fetchLevel(cycle, level, fhours) {
-  const frames = await Promise.all(fhours.map((fh) => fetchFrameTwice(cycle, level, fh)));
-  return {
-    header: outHeader(),
-    level,
-    source: 'gfs',
-    cycle: `${cycle.cycleDate}${pad(cycle.cycleHour)}z`,
-    cycleISO: `${cycle.cycleDate.slice(0, 4)}-${cycle.cycleDate.slice(4, 6)}-${cycle.cycleDate.slice(6, 8)}T${pad(cycle.cycleHour)}:00:00Z`,
-    fhours,
-    frames,
-  };
+// ---- one hour of one level, packed small and kept on disk by run, so restarts are instant and NOMADS stays happy ----
+const runName = (c) => c.cycleDate + pad(c.cycleHour);
+const runISO = (run) => `${run.slice(0, 4)}-${run.slice(4, 6)}-${run.slice(6, 8)}T${run.slice(8, 10)}:00:00Z`;
+const packPath = (run, level, f) => path.join(DATA_DIR, run, `${level}_${DEG}deg_f${fh3(f)}.bin`);
+const packs = new Map();                                    // run:level:hour -> the packed file, or the fetch already under way
+// Eight requests to NOAA at a time; the rest wait their turn.
+let going = 0;
+const line = [];
+async function inTurn(job) {
+  if (going >= 8) await new Promise((go) => line.push(go)); else going++;
+  try { return await job(); }
+  finally { const next = line.shift(); if (next) next(); else going--; }
 }
-// ---- disk cache (per cycle+level+res+range), so restarts are instant and NOMADS stays happy ----
-function cachePath(cycle, level, tag) {
-  return path.join(DATA_DIR, `gfs_${cycle.cycleDate}${pad(cycle.cycleHour)}z_${level}_${DEG}deg_${tag}.json`);
+function readPack(run, level, f) {
+  try { return fs.readFileSync(packPath(run, level, f)); } catch (_) { return null; }
 }
-function readJson(p) {
-  try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch (_) { return null; }
+function savePack(run, level, f, buf) {
+  const to = packPath(run, level, f);
+  try { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.writeFileSync(to + '.part', buf); fs.renameSync(to + '.part', to); }
+  catch (e) { console.error(`rgmeteo: couldn't save ${level} hour ${f} to disk: ${e.message}`); }
 }
-function writeCache(cycle, level, tag, field) {
-  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(cachePath(cycle, level, tag), JSON.stringify(field)); }
-  catch (e) { console.error(`rgmeteo: couldn't save ${level} ${tag} to disk: ${e.message}`); }
-}
-// The newest saved run for a level whose forecast hours still reach right now. An older file
-// is all past tense, so it doesn't count. Same run: prefer the range asked for, then the longest.
-function savedRun(level, tag) {
-  let names;
-  try { names = fs.readdirSync(DATA_DIR); } catch (_) { return null; }
-  const found = [];
-  for (const name of names) {
-    const m = /^gfs_(\d{4})(\d{2})(\d{2})(\d{2})z_(.+)_([\d.]+)deg_h(\d+)\.json$/.exec(name);
-    if (!m || m[5] !== level || Number(m[6]) !== DEG) continue;
-    const t0 = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4]), hours = +m[7];
-    if (Date.now() > t0 + hours * 3600e3) continue;
-    found.push({ name, t0, hours, match: `h${hours}` === tag });
+function getPack(cycle, level, f) {
+  const run = runName(cycle), key = `${run}:${level}:${f}`;
+  if (!packs.has(key)) {
+    const p = (async () => {
+      const have = readPack(run, level, f);
+      if (have) return have;
+      const buf = pack(await inTurn(() => fetchFrameTwice(cycle, level, f)), outHeader());
+      savePack(run, level, f, buf);
+      return buf;
+    })();
+    p.catch(() => packs.delete(key));
+    packs.set(key, p);
   }
-  found.sort((a, b) => b.t0 - a.t0 || (b.match - a.match) || b.hours - a.hours);
-  for (const f of found) {
-    const field = readJson(path.join(DATA_DIR, f.name));
-    if (field && field.source === 'gfs' && field.frames && field.frames.length) return field;
+  return packs.get(key);
+}
+// One packed hour for the page: of the run it's on, or of a saved one. null = not here any more.
+async function getFrame(run, level, f) {
+  if (!LEVELS.includes(level)) return null;
+  const key = `${run}:${level}:${f}`;
+  return packs.has(key) ? packs.get(key) : readPack(run, level, f);
+}
+const listOf = (run, level, fhours) => ({ header: outHeader(), level, source: 'gfs', run, cycle: run + 'z', cycleISO: runISO(run), fhours });
+// The newest saved run for a level whose forecast hours still reach right now. An older one is all
+// past tense, so it doesn't count. Same run: the range asked for first, then the longest.
+function savedRun(level, hours) {
+  let runs;
+  try { runs = fs.readdirSync(DATA_DIR).filter((n) => /^\d{10}$/.test(n)).sort().reverse(); } catch (_) { return null; }
+  const ranges = [hours].concat(RANGES.filter((h) => h !== hours).reverse());
+  for (const run of runs) {
+    for (const h of ranges) {
+      const fhours = fhoursFor(h);
+      if (Date.now() > Date.parse(runISO(run)) + fhours[fhours.length - 1] * 3600e3) continue;
+      if (fhours.every((f) => fs.existsSync(packPath(run, level, f)))) return listOf(run, level, fhours);
+    }
   }
   return null;
 }
@@ -247,7 +260,7 @@ async function currentCycle() {
   if (!cycleAsk) {                                          // everyone asking at once shares one check
     cycleAsk = latestCycle()
       .then((c) => {
-        if (!cycleCache || cycleCache.cycleDate !== c.cycleDate || cycleCache.cycleHour !== c.cycleHour) memo.clear();
+        if (!cycleCache || runName(cycleCache) !== runName(c)) packs.clear();
         cycleCache = c; cycleCachedAt = Date.now();
         return c;
       })
@@ -255,35 +268,22 @@ async function currentCycle() {
   }
   return cycleAsk;
 }
-const memo = new Map();                                     // cycle:level:range -> field
-const asking = new Map();                                   // same key -> the fetch already under way
 const state = { lastOk: null, lastMiss: null };             // for /api/health
 async function getField(level, hours = DEFAULT_HOURS) {
   if (!LEVELS.includes(level)) level = 'surface';
-  const h = clampHours(hours);
-  const fhours = FHOURS_ENV || fhoursFor(h);
-  const tag = FHOURS_ENV ? 'env' : 'h' + h;
+  const h = clampHours(hours), fhours = FHOURS_ENV || fhoursFor(h);
   try {
     const cycle = await currentCycle();
-    const key = `${cycle.cycleDate}${cycle.cycleHour}:${level}:${tag}`;
-    if (memo.has(key)) return memo.get(key);
-    if (!asking.has(key)) {
-      asking.set(key, (async () => {
-        let field = readJson(cachePath(cycle, level, tag));
-        if (!field) { field = await fetchLevel(cycle, level, fhours); writeCache(cycle, level, tag, field); }
-        memo.set(key, field);
-        state.lastOk = new Date().toISOString();
-        return field;
-      })().finally(() => asking.delete(key)));
-    }
-    return await asking.get(key);
+    await Promise.all(fhours.map((f) => getPack(cycle, level, f)));
+    state.lastOk = new Date().toISOString();
+    return listOf(runName(cycle), level, fhours);
   } catch (e) {
     const miss = { source: 'GFS', host: NOMADS_HOST, level, reason: plainReason(e), at: new Date().toISOString() };
     state.lastMiss = miss;
-    const saved = savedRun(level, tag);
+    const saved = savedRun(level, h);
     console.error(`rgmeteo: GFS ${level} isn't fetching. ${miss.reason} ${saved ? 'Using the saved ' + saved.cycle + ' run.' : 'No saved run reaches now.'}`);
     if (saved) return Object.assign({}, saved, { notFetching: miss });
     throw Object.assign(new Error(`GFS ${level} isn't fetching. ${miss.reason}`), { miss });
   }
 }
-module.exports = { getField, LEVELS, state, getColumn, latestCycle, fetchFrameTwice, fetchColumnTwice, fetchSoundingTwice, fhoursFor, outHeader, COLUMN_HOURS };   // the last seven are for the GitHub wind builder
+module.exports = { getField, getFrame, LEVELS, state, getColumn, latestCycle, fetchFrameTwice, fetchColumnTwice, fetchSoundingTwice, fhoursFor, outHeader, RANGES, COLUMN_HOURS };   // latestCycle on is for the GitHub wind builder

@@ -5,13 +5,13 @@
 const fs = require('fs'), path = require('path');
 const gfs = require('./gfs'), euro = require('./euro'), { pack } = require('./windpack'), { plainReason } = require('./fetch');
 const OUT = path.resolve(process.argv[2] || 'wind');
-const HOURS = [...new Set([12, 24, 48].flatMap((h) => gfs.fhoursFor(h)))].sort((a, b) => a - b);
-// The euro's hours that fall inside GFS's 48, by the real time they're for.
+const HOURS = [...new Set(gfs.RANGES.flatMap((h) => gfs.fhoursFor(h)))].sort((a, b) => a - b);
+// The euro's hours that fall inside GFS's 5 days, by the real time they're for: every 3 out to 48, every 6 past that.
 async function makeEuro(gfsISO) {
   const dir = path.join(OUT, 'euro');
   try {
     const c = await euro.latestRun(), run = euro.runName(c), lag = (Date.parse(gfsISO) - Date.parse(euro.cycleISO(c))) / 3600e3;
-    const hours = euro.HOURS.filter((h) => h >= lag && h <= lag + 48);
+    const hours = euro.HOURS.filter((h) => h >= lag && (h <= lag + 48 || (h <= lag + 120 && (h - lag) % 6 === 0)));
     if (!hours.length) throw Object.assign(new Error(`The newest euro run ECMWF has is ${run}z, too old for these hours.`), { code: 'RG_PLAIN' });
     fs.mkdirSync(path.join(dir, run), { recursive: true });
     const jobs = gfs.LEVELS.flatMap((level) => hours.map((h) => ({ level, h }))), total = jobs.length;

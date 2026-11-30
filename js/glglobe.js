@@ -25,6 +25,7 @@ uniform vec4 rBox;
 uniform vec4 wMatch;
 uniform float rMarks;
 uniform float statesOn, riversOn;
+uniform float soft;
 const float PI = 3.14159265;
 mat3 camBasis(float lo, float la){
   vec3 C = vec3(cos(la)*sin(lo), sin(la), cos(la)*cos(lo));
@@ -89,7 +90,7 @@ void main(){
     if(picMode < 1.5 && rMarks > 0.5) base *= 1.0 - 0.34 * inbox * (1.0 - clamp(rp.a * 255.0, 0.0, 1.0)) * (1.0 - clamp(wp.a * 8.0, 0.0, 1.0));
     base = base * (1.0 - pc.a * k) + pc.rgb * lit * k;
   }
-  vec3 lc = texture2D(lines, tuv).rgb;
+  vec3 lc = texture2D(lines, tuv).rgb * soft;
   if(picMode > 1.5 && picMode < 2.5){
     base = mix(base, vec3(0.45,0.78,0.88), lc.r * 0.70);
     base = mix(base, vec3(0.40,0.62,0.70), lc.g * 0.38 * statesOn);
@@ -118,6 +119,9 @@ class GLGlobe {
     this.picMatch = [{ k: 1, c: 0 }, { k: 1, c: 0 }];
     this.statesOn = true;              // state/province borders (baked in the lines texture)
     this.riversOn = true;              // river landmarks (baked in the lines texture)
+    this.soft = 1;                     // how much of the lines texture shows (close up the page draws its own)
+    this.map = null;                   // the lines themselves, for that
+    this.landNo = 0;                   // which picture of the land is up: 0 none, 1 whole-globe, 2 close-up
     this._initGL();
   }
   _initGL() {
@@ -188,7 +192,8 @@ class GLGlobe {
       tx.closePath();
     }
     tx.fill('evenodd');
-    this.landTex = this._uploadTex(tc);
+    try { await rgFine.loadLakes(); this._cutLakes(tx, rgFine.farLakeRings, TW, TH); } catch (e) { missing.push('lakes'); console.warn('lakes load', e); }
+    if (!this.landNo) { this.landTex = this._uploadTex(tc); this.landNo = 1; }     // 2 = the finer one beat it here
     // --- line texture: coasts+borders (R), states (G), rivers+lakes (B); broken at the dateline ---
     const [borderLines, stateLines, riverFeats] = await Promise.all([linesOf('borders-110m.json', 'country borders'), linesOf('states-50m.json', 'state borders'), riversOf('rivers.json', 'rivers')]);
     const big = this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE) >= 8192 ? 2 : 1;   // twice as sharp where the device can hold it
@@ -221,12 +226,33 @@ class GLGlobe {
       } else strokePath(rv.pts, 1.2, '#00f');
     }
     this.linesTex = this._uploadTex(lc);
+    this.map = { coast: rings, borders: borderLines, states: stateLines, rivers: riverFeats };
     return missing;
   }
-  _uploadTex(canvas) {
+  // Lakes are water: painted back out of the land. An island in a lake is a ring inside its ring, so it stays land.
+  _cutLakes(tx, lakes, TW, TH) {
+    tx.fillStyle = '#000'; tx.beginPath();
+    for (const r of lakes) { for (let i = 0; i < r.length; i += 2) { const x = (r[i] + 180) / 360 * TW, y = (90 - r[i + 1]) / 180 * TH; if (i) tx.lineTo(x, y); else tx.moveTo(x, y); } tx.closePath(); }
+    tx.fill('evenodd');
+  }
+  // The land again, from the close-up shapes.
+  fineLand(rings, lakes) {
+    const gl = this.gl, TW = gl.getParameter(gl.MAX_TEXTURE_SIZE) >= 4096 ? 4096 : 2048, TH = TW / 2;
+    const c = document.createElement('canvas'); c.width = TW; c.height = TH;
+    const tx = c.getContext('2d');
+    tx.fillStyle = '#000'; tx.fillRect(0, 0, TW, TH);
+    tx.fillStyle = '#fff'; tx.beginPath();
+    for (const r of rings) { for (let i = 0; i < r.length; i += 2) { const x = (r[i] + 180) / 360 * TW, y = (90 - r[i + 1]) / 180 * TH; if (i) tx.lineTo(x, y); else tx.moveTo(x, y); } tx.closePath(); }
+    tx.fill('evenodd');
+    this._cutLakes(tx, lakes, TW, TH);
+    const old = this.landTex;
+    this.landTex = this._uploadTex(c, gl.LUMINANCE); this.landNo = 2;
+    if (old) gl.deleteTexture(old);
+  }
+  _uploadTex(canvas, kind = this.gl.RGBA) {
     const gl = this.gl, tex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    gl.texImage2D(gl.TEXTURE_2D, 0, kind, kind, gl.UNSIGNED_BYTE, canvas);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -351,7 +377,7 @@ class GLGlobe {
   render() {
     const gl = this.gl, w = this.cv.width, h = this.cv.height;
     const p = this.pic, now = this.time || Date.now();
-    const is = [this.lon0, this.lat0, this.zoom, w, h, this.statesOn, this.riversOn, !!this.landTex, !!this.linesTex, Math.round(now / 60000),
+    const is = [this.lon0, this.lat0, this.zoom, w, h, this.soft, this.statesOn, this.riversOn, this.landNo, !!this.linesTex, Math.round(now / 60000),
       this.overlayOn, this.sc.A.tag, this.sc.B.tag, this.sc.mix.toFixed(3), this.picMode,
       p.world.on, p.world.A.tag, p.world.B.tag, p.world.mix.toFixed(3), p.region.on, p.region.A.tag, p.region.B.tag, p.region.mix.toFixed(3), this.picMatch.map((m) => m.k + ':' + m.c).join()].join();
     if (is === this._was) return;                   // nothing changed: the last picture is still up, and the phone stays cool
@@ -368,6 +394,7 @@ class GLGlobe {
     if (this.linesTex) { gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.linesTex); gl.uniform1i(this.U('lines'), 2); }
     gl.uniform1f(this.U('statesOn'), this.statesOn ? 1 : 0);
     gl.uniform1f(this.U('riversOn'), this.riversOn ? 1 : 0);
+    gl.uniform1f(this.U('soft'), this.soft);
     const ov = (this.overlayOn && this.sc.A.tex && this.sc.B.tex) ? 1 : 0;   // only if data is actually loaded
     gl.uniform1f(this.U('overlayOn'), ov);
     gl.uniform1i(this.U('tempCol'), 1); gl.uniform1i(this.U('tempColB'), 7); gl.uniform1f(this.U('tempMix'), this.sc.mix);

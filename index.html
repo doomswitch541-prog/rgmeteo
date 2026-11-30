@@ -7,6 +7,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>rgmeteo</title>
 <link rel="stylesheet" href="/rgmeteo/styles.css">
+<link rel="icon" type="image/png" sizes="32x32" href="/rgmeteo/icons/icon-32.png">
+<link rel="apple-touch-icon" href="/rgmeteo/icons/icon-180.png">
+<link rel="manifest" href="/rgmeteo/manifest.webmanifest">
+<meta name="theme-color" content="#05080b">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="rgmeteo">
 </head>
 <body>
   <header class="topbar">
@@ -44,7 +52,7 @@
       <div class="tl-ticks" id="tlTicks"></div>
       <div class="tl-head" id="tlHead"></div>
     </div>
-    <button class="ctl" id="speedBtn" title="Loop speed — how fast the forecast &amp; radar play">⏱ 0.5×</button>
+    <button class="ctl" id="speedBtn" title="Loop speed — how fast the forecast &amp; radar play">⏱ 1×</button>
     <button class="ctl" id="windBtn" title="Wind speed — particle animation only (doesn't move the clock)">💨 1×</button>
     <button class="ctl" id="expandBtn" title="Expand the forecast range">24h</button>
     <div class="tl-time" id="tlTime">—</div>
@@ -62,6 +70,7 @@
   <script src="/rgmeteo/js/windpack.js"></script>
   <script src="/rgmeteo/js/api.js"></script>
   <script src="/rgmeteo/js/globe.js"></script>
+  <script src="/rgmeteo/js/coast.js"></script>
   <script src="/rgmeteo/js/earth.js"></script>
   <script src="/rgmeteo/js/particles.js"></script>
   <script src="/rgmeteo/js/pictures.js"></script>

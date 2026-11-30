@@ -1,5 +1,7 @@
 const MAX_AGE = 150;        // beats (sixtieths of a second) a particle lives before respawn
 const STEP = 0.10;          // deg-per-(m/s) advance scale — tuned for visible motion
+// A latitude picked so the same amount of globe gets the same number of arrows; plain degrees would crowd the poles.
+const even = (a, b) => { const s = Math.sin(a * Math.PI / 180); return Math.asin(s + Math.random() * (Math.sin(b * Math.PI / 180) - s)) * 180 / Math.PI; };
 class ParticleField {
   constructor(field, count) {
     this.setField(field);
@@ -28,9 +30,9 @@ class ParticleField {
     if (this.region) {
       const r = this.region;
       lon = ((r.lon + (Math.random() - 0.5) * r.w + 180) % 360 + 360) % 360 - 180;
-      lat = Math.max(-89, Math.min(89, r.lat + (Math.random() - 0.5) * r.h));
+      lat = even(Math.max(-89, r.lat - r.h / 2), Math.min(89, r.lat + r.h / 2));
     } else {
-      lon = Math.random() * 360 - 180; lat = Math.random() * 180 - 90;
+      lon = Math.random() * 360 - 180; lat = even(-89, 89);
     }
     return { lon, lat, age: Math.random() * maxAge, maxAge, jit: 0.55 + Math.random() * 0.9 };
   }
@@ -87,7 +89,6 @@ class ParticleField {
         continue;
       }
       const { u, v } = this.sample(p.lon, p.lat, ft);
-      p.pLon = p.lon; p.pLat = p.lat;
       const coslat = Math.max(0.15, Math.cos(p.lat * Math.PI / 180));
       p.lon += (u * mul * p.jit) / coslat / 30;    // p.jit = this particle's own pace (stagger)
       p.lat += (v * mul * p.jit) / 30;
@@ -114,8 +115,10 @@ class ParticleField {
     for (const p of this.particles) {
       if (p.pLon === undefined) continue;
       const a = globe.project(p.pLon, p.pLat), b = globe.project(p.lon, p.lat);
-      if (!a.visible || !b.visible) continue;
-      if (Math.hypot(b.x - a.x, b.y - a.y) > maxSeg) continue;   // skip wrap/respawn jumps (streaks)
+      const far = a.visible && b.visible ? Math.hypot(b.x - a.x, b.y - a.y) : Infinity;
+      if (far < 0.9) continue;                                   // not a pixel yet: the next piece of its trail starts where the last one ended
+      p.pLon = p.lon; p.pLat = p.lat;
+      if (far > maxSeg) continue;                                // skip wrap/respawn jumps (streaks)
       halo.moveTo(a.x, a.y); halo.lineTo(b.x, b.y);
       let bi = ((p.spd || 0) / maxS * NB) | 0; if (bi < 0) bi = 0; else if (bi >= NB) bi = NB - 1;
       const bp = bins[bi]; bp.moveTo(a.x, a.y); bp.lineTo(b.x, b.y);
@@ -123,12 +126,16 @@ class ParticleField {
     }
     if (!any) return;
     ctx.lineCap = 'round';
-    ctx.strokeStyle = 'rgba(4,10,16,0.55)'; ctx.lineWidth = core + 1.5; ctx.stroke(halo);
     ctx.lineWidth = core;
     for (let i = 0; i < NB; i++) {
       ctx.strokeStyle = layerColor(mode, (i + 0.5) / NB * (mode === 'lower' ? 25 : 60), boost);
       ctx.stroke(bins[i]);
     }
+    // The dark edge goes in underneath. On top it would paint over the trail behind every arrow, and on
+    // slow air that left a dot and no trail at all.
+    ctx.globalCompositeOperation = 'destination-over';
+    ctx.strokeStyle = 'rgba(4,10,16,0.55)'; ctx.lineWidth = core + 1.5; ctx.stroke(halo);
+    ctx.globalCompositeOperation = 'source-over';
   }
 }
 // Trails decay in real time: `keep` is what's left after one sixtieth of a second. It fades every
@@ -136,7 +143,7 @@ class ParticleField {
 let owed = 0;
 function fadeFx(ctx, w, h, beat = 1, keep = 0.92) {
   owed += beat;
-  if (owed < 1.8) return;
+  if (owed < Math.max(1.8, 0.075 / -Math.log(keep))) return;
   const k = Math.pow(keep, owed); owed = 0;
   ctx.globalCompositeOperation = 'destination-in';
   ctx.fillStyle = `rgba(0,0,0,${k.toFixed(4)})`;

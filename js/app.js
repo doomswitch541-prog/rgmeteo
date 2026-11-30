@@ -58,11 +58,12 @@ const LANDMARKS = [
   { n: 'Uluru', lat: -25.34, lon: 131.04 }, { n: 'Matterhorn', lat: 45.98, lon: 7.66 },
 ];
 let rangeHours = 24;          // forecast window; the Expand button cycles EXPAND
-const EXPAND = [12, 24, 48];
+const EXPAND = [12, 24, 48, 120];
+const rangeName = () => (rangeHours > 48 ? rangeHours / 24 + ' days' : rangeHours + 'h');
 const LOOP_MUL = [0.25, 0.5, 1, 2], LOOP_LABELS = ['0.25×', '0.5×', '1×', '2×'];
 const WIND_MUL = [0.25, 0.5, 1, 2], WIND_LABELS = ['0.25×', '0.5×', '1×', '2×'];
-const BASE_FT = 0.012;
-let loopIdx = 1;   // forecast-clock speed (the timeline/radar loop)
+const BASE_FT = 0.003;
+let loopIdx = 2;   // forecast-clock speed (the timeline/radar loop), default 1×
 let windIdx = 2;   // wind-animation speed (particle streaming), default 1×
 const CORES = navigator.hardwareConcurrency || 4;
 const MEM = navigator.deviceMemory || 8;                 // Chromium-only; undefined→8 on Firefox
@@ -116,7 +117,7 @@ async function boot() {
   bind('windBtn', 'onclick', cycleWind);
   const wb = document.getElementById('windBtn'); if (wb) wb.textContent = '💨 ' + WIND_LABELS[windIdx];
   bind('expandBtn', 'onclick', cycleExpand);
-  const eb = document.getElementById('expandBtn'); if (eb) eb.textContent = rangeHours + 'h';
+  const eb = document.getElementById('expandBtn'); if (eb) eb.textContent = rangeName();
   const ro = document.getElementById('readout');           // a finger on the Skew-T reads that height
   let reading = false;
   const skewRead = (e) => {
@@ -170,6 +171,7 @@ async function boot() {
   if (glMode) { syncGL(); if (glGlobe) glGlobe.render(); }
   else { drawBase(); baseDirty = false; setInterval(() => { baseDirty = true; }, 60000); }  // advance the canvas terminator each minute
   requestAnimationFrame(loop);
+  if (!glMode) rgFine.loadLakes().then(() => { baseDirty = true; }).catch(e => { mapMissing('lakes'); console.error('lakes load', e); });
   if (!glMode) Earth.load().then(() => { baseDirty = true; }).catch(e => { mapMissing('land'); console.error('earth load', e); });
   rebuildLayers().then(warmup).catch(e => {
     rgNotices.set('gfs', { text: 'The wind page hit an error: ' + (e && e.message || e), retry: rebuildLayers });
@@ -182,8 +184,17 @@ function mapMissing(name) {
   mapLost.add(name);
   rgNotices.set('map', { text: `Part of the map isn't loading: ${[...mapLost].join(', ')}.`, retry: () => location.reload() });
 }
+// The finer map: asked for when the view starts coming in, used from 2.2× on.
+const fineOn = () => rgFine.ready && zoom >= 2.2;
+let fineAsked = false;
+function wantFine() {
+  if (fineAsked) return;
+  fineAsked = true;
+  rgFine.load().then(() => { if (glGlobe) glGlobe.fineLand(rgFine.rings, rgFine.lakeRings); baseDirty = true; isoDirty = true; })
+    .catch((e) => { mapMissing('close-up coasts'); console.error('fine map', e); });
+}
 async function loadGLMap() {
-  try { for (const name of await glGlobe.loadLand()) mapMissing(name); }
+  try { for (const name of await glGlobe.loadLand()) mapMissing(name); isoDirty = true; }
   catch (e) { mapMissing('land'); console.warn('land/borders load', e); }
 }
 // Anything that came from outside gets escaped before it goes into markup.
@@ -338,7 +349,8 @@ function ensureRaster(pf) {
 // together, gated by isoDirty, so they stay cheap (no per-animation-frame reprojection).
 function drawOverlays() {
   if (!isoCtx) return;
-  const anyOn = isobars || showCities || showLandmarks || lastClickLon !== null;
+  const close = sharpness(), anyOn = isobars || showCities || showLandmarks || lastClickLon !== null || close > 0;
+  if (glGlobe) glGlobe.soft = 1 - close;
   if (!anyOn) { if (overlaysDrawn) { isoCtx.clearRect(0, 0, W, H); overlaysDrawn = false; isoSegs = null; } return; }
   const pf = primary();
   if (isobars && pf && pf.frames && pf.nFrames) {
@@ -368,6 +380,7 @@ function drawOverlays() {
   if (!isoDirty) return;                                    // otherwise reuse what's on the canvas
   isoDirty = false; overlaysDrawn = true;
   isoCtx.clearRect(0, 0, W, H);
+  if (close > 0) drawSharpLines(close);
   if (isobars && isoSegs) { const taken = []; for (const s of isoSets) drawIsobarLines(s); if (!moving) for (const s of isoSets) drawIsobarLabels(s.best, s.cfg, s.color, taken); for (const s of isoSets) drawPressureCenters(s); }
   // Cities + landmarks share ONE declutter set so their labels never pile up. Landmarks are
   // placed first (curated → priority), then cities fill the gaps around them.
@@ -375,6 +388,50 @@ function drawOverlays() {
   if (showLandmarks) drawLandmarks(placed);
   if (showCities) drawCities(placed);
   if (lastClickLon !== null) drawPin();
+}
+// Globe GL close up: coasts, borders and rivers get drawn as real lines. The globe's own copy of them is
+// a picture, which goes soft past 3× or so, and this one fades in as that one fades out.
+const sharpness = () => (glMode && glGlobe && glGlobe.map ? clamp((zoom - 2.4) / 1.2, 0, 1) : 0);
+let sharpMap = null;
+function drawSharpLines(k) {
+  const vec = (lon, lat) => { const a = lon * D2R, b = lat * D2R, c = Math.cos(b); return [c * Math.sin(a), Math.sin(b), c * Math.cos(a)]; };
+  if (!sharpMap) {                                          // each line with the middle of it and how far it reaches, so the ones nowhere near the screen are skipped
+    const sized = (pts, extra) => {
+      const v = pts.map((q) => vec(q[0], q[1])), m = [0, 1, 2].map((i) => v.reduce((s, q) => s + q[i], 0)), n = Math.hypot(...m) || 1, c = m.map((x) => x / n);
+      return { pts, c, far: Math.acos(clamp(Math.min(...v.map((q) => q[0] * c[0] + q[1] * c[1] + q[2] * c[2])), -1, 1)), ...extra };
+    };
+    const cut = (pts) => { const out = []; for (let i = 0; i < pts.length - 1; i += 60) out.push(sized(pts.slice(i, i + 61))); return out; };
+    const g = glGlobe.map;
+    sharpMap = { coast: g.coast.flatMap(cut), borders: g.borders.flatMap(cut), states: g.states.flatMap(cut), rivers: g.rivers.map((r) => sized(r.pts, { lake: r.kind === 'lake' })) };
+  }
+  const eye = vec(globe.lon0, globe.lat0), reachOut = Math.asin(Math.min(1, Math.hypot(W, H) / 2 / globe.R));
+  const near = (l) => Math.acos(clamp(l.c[0] * eye[0] + l.c[1] * eye[1] + l.c[2] * eye[2], -1, 1)) < reachOut + l.far + 0.01;
+  const trace = (p, l) => {
+    let pen = false, was = null;
+    for (const [lon, lat] of l.pts) {
+      const q = globe.project(lon, lat);
+      if (!q.visible || (was !== null && Math.abs(lon - was) > 180)) { pen = false; was = lon; continue; }
+      if (pen) p.lineTo(q.x, q.y); else p.moveTo(q.x, q.y);
+      pen = true; was = lon;
+    }
+  };
+  const path = (list) => { const p = new Path2D(); for (const l of list) if (near(l)) trace(p, l); return p; };
+  const f = rgFine.ready ? rgFine.paths(globe, W, H) : null;   // the fine shapes, once they're here
+  const line = (p, w, color) => { isoCtx.lineWidth = w; isoCtx.strokeStyle = color; isoCtx.stroke(p); };
+  const light = overlay === 'vapor';                        // dark lines vanish in its dry air
+  isoCtx.save();
+  isoCtx.globalAlpha = k; isoCtx.lineJoin = isoCtx.lineCap = 'round';
+  if (showRivers) {
+    const p = path(sharpMap.rivers.filter((r) => !r.lake));
+    line(p, 1.3, 'rgba(95,165,228,.85)');
+    for (const r of sharpMap.rivers) if (r.lake && near(r)) { const b = new Path2D(); trace(b, r); b.closePath(); isoCtx.fillStyle = 'rgba(95,165,228,.85)'; isoCtx.fill(b); }
+  }
+  if (showStates) { const p = f ? f.states : path(sharpMap.states); line(p, 2, light ? 'rgba(6,14,20,.3)' : 'rgba(6,14,20,.55)'); line(p, 0.8, 'rgba(140,165,182,.6)'); }
+  const b = f ? f.borders : path(sharpMap.borders), c = f ? f.coast : path(sharpMap.coast);
+  if (f) { line(f.lakes, 2, 'rgba(4,10,15,.55)'); line(f.lakes, 0.8, light ? 'rgba(125,205,228,.7)' : 'rgba(150,190,210,.6)'); }
+  line(b, 2.6, 'rgba(4,10,15,.7)'); line(c, 2.4, 'rgba(4,10,15,.7)');
+  line(b, 1.1, light ? 'rgba(125,205,228,.85)' : 'rgba(165,195,212,.75)'); line(c, 1, light ? 'rgba(125,205,228,.85)' : 'rgba(150,190,210,.7)');
+  isoCtx.restore();
 }
 // Pick what to contour and how, from the current level + frame. SURFACE → MSLP isobars (2 hPa,
 // bold every 20, ref 1013 for the tint). An UPPER level with a height field → geopotential-height
@@ -720,6 +777,7 @@ function sizeCanvases() {
 const ZOOM_MAX = 10;
 function setZoom(z) {
   zoom = Math.max(0.6, Math.min(ZOOM_MAX, z));
+  if (zoom >= 1.6) wantFine();
   const R = Math.min(W, H) * 0.46 * zoom;
   globe.resize(W / 2, H / 2, R);
   syncGL(); viewMoved();
@@ -739,11 +797,11 @@ async function fetchField(lvl) {
   if (!d.frames || !d.frames.length) throw new Error('The run came back with no hours in it.');
   return d;
 }
-// The euro for the same stretch of real time GFS covers: every 3 hours, or every 6 when GFS is.
+// The euro for the same stretch of real time GFS covers: every 3 hours, or every 6 on the 5-day range.
 async function fetchEuro(lvl, gfs) {
   const hold = Math.floor(Date.now() / 216e5) * 216e5;      // GFS not there: from the last 6-hour mark on
   const [t0, t1] = await gfs.then((d) => { const c = Date.parse(d.cycleISO); return [c + d.fhours[0] * 3600e3, c + d.fhours[d.fhours.length - 1] * 3600e3]; }, () => [hold, hold + rangeHours * 3600e3]);
-  return RG_API.euro(lvl, t0, t1, rangeHours > 24 ? 6 : 3);
+  return RG_API.euro(lvl, t0, t1, rangeHours > 48 ? 6 : 3);
 }
 // "12z run (Sun 6:00 AM CST)"
 function runLabel(iso) {
@@ -775,6 +833,16 @@ function euroNotice(why) {
   if (why) rgNotices.set('euro', { text: `The euro isn't fetching. ${why}${layers.length ? ' Only GFS is drawn.' : ''}`, retry: retryGfs });
   else rgNotices.clear('euro');
 }
+// Back on screen after half an hour or more (an app on the home screen never reloads by itself): the
+// newest run, and the clock on right now.
+let leftAt = 0;
+document.addEventListener('visibilitychange', async () => {
+  if (document.hidden) { leftAt = Date.now(); return; }
+  if (!leftAt || Date.now() - leftAt < 30 * 60e3) return;
+  leftAt = 0; columns.clear(); capeField = null; capeTried = null;
+  await rebuildLayers();
+  wantMs = null; setClock(); clearFx();
+});
 function retryGfs() {
   columns.clear(); capeField = null; capeTried = null;
   rebuildLayers();
@@ -800,7 +868,14 @@ function viewBox() {
 // (It used to be tied to the globe's size, so zooming in made the same wind look over 4 times faster.)
 const pxPerMs = () => 0.9 * Math.pow(clamp(Math.min(W, H) / 400, 0.8, 3), 0.35);
 const reach = () => pxPerMs() / 60 / (globe.R * D2R) / (0.10 / 30);
-const trailKeep = () => 0.958;
+// How much of a trail is left after a sixtieth of a second. Slow levels hold theirs longer, so the
+// surface draws streaks on a whole globe and not dots; the jet stays as it was.
+const TYPICAL = { surface: 12, '925hPa': 18, '850hPa': 20, '700hPa': 22 };   // mph
+const trailKeep = () => {
+  let secs = 0;
+  for (const L of layers) secs += clamp(12 / ((TYPICAL[L.level] || 60) / 22 * 10 * pxPerMs()), 1.16, 2.6);   // seconds it stays visible
+  return Math.pow(0.05, 1 / (60 * (secs / layers.length || 1.16)));
+};
 function makeLayer(data, mode, lvl, count) {
   const field = new ParticleField(data, count), model = data.source === 'euro' ? 'euro' : 'gfs';
   field.reach = reach();
@@ -946,12 +1021,15 @@ function drawBase() {
   const g = baseCtx.createRadialGradient(cx - R * 0.3, cy - R * 0.3, R * 0.2, cx, cy, R);
   g.addColorStop(0, '#123243'); g.addColorStop(1, '#08131c');   // lit ocean (brighter, GL-parity)
   baseCtx.beginPath(); baseCtx.arc(cx, cy, R, 0, 2 * Math.PI); baseCtx.fillStyle = g; baseCtx.fill();
-  Earth.draw(baseCtx, globe);
+  const fine = fineOn();
+  if (fine) rgFine.fill(baseCtx, globe, W, H, '#16242e'); else Earth.draw(baseCtx, globe);
+  const shores = rgFine.lakes(baseCtx, globe, W, H, g, fine);
   drawGraticule();
   if (SCALAR[overlay]) drawScalarOverlay();     // real temp/CAPE/wind color over land+ocean (borders draw on top)
   if (flowPic) { drawDayNight(); drawPictures(); }   // shading goes under pictures, so night doesn't change what they show
-  drawBorders();
-  if (showStates) drawStateBorders();
+  drawCoast(fine, shores);
+  drawBorders(fine);
+  if (showStates) drawStateBorders(fine);
   if (showRivers) drawRivers();
   if (!flowPic) drawDayNight();                 // real terminator shading over land+ocean
   baseCtx.beginPath(); baseCtx.arc(cx, cy, R, 0, 2 * Math.PI);
@@ -995,11 +1073,20 @@ function drawDayNight() {
   baseCtx.fillStyle = g; baseCtx.fillRect(cx - R, cy - R, 2 * R, 2 * R);
   baseCtx.restore();
 }
+// Coasts and lake shores, over the color maps and pictures (they used to be under them), with a dark edge there so they show.
+function drawCoast(fine, shores) {
+  const coast = fine ? rgFine.paths(globe, W, H).coast : Earth.coast(globe);
+  baseCtx.lineJoin = 'round';
+  if (SCALAR[overlay] || flowPic) { baseCtx.strokeStyle = 'rgba(4,10,15,0.55)'; baseCtx.lineWidth = 2.2; baseCtx.stroke(coast); baseCtx.stroke(shores); }
+  baseCtx.strokeStyle = fine ? 'rgba(150,182,202,0.62)' : 'rgba(140,170,190,0.5)'; baseCtx.lineWidth = fine ? 1 : 0.8; baseCtx.stroke(coast);
+  baseCtx.strokeStyle = 'rgba(140,170,190,0.42)'; baseCtx.lineWidth = 0.7; baseCtx.stroke(shores);
+}
 // Country borders on the canvas globe (parity with the GL page). Breaks the path at the
 // horizon (back-of-globe points) and at the dateline so no lines streak across.
-function drawBorders() {
-  if (!borders.length) return;
+function drawBorders(fine) {
   baseCtx.strokeStyle = 'rgba(155,185,205,0.42)'; baseCtx.lineWidth = 1;
+  if (fine) { baseCtx.lineJoin = 'round'; baseCtx.stroke(rgFine.paths(globe, W, H).borders); return; }
+  if (!borders.length) return;
   for (const line of borders) {
     baseCtx.beginPath(); let pen = false, plon = null;
     for (const [lon, lat] of line) {
@@ -1013,9 +1100,10 @@ function drawBorders() {
 }
 // State/province borders — fainter than country lines so the hierarchy reads (country >
 // state). Same horizon/dateline breaking as drawBorders.
-function drawStateBorders() {
-  if (!stateBorders.length) return;
+function drawStateBorders(fine) {
   baseCtx.strokeStyle = 'rgba(150,175,195,0.30)'; baseCtx.lineWidth = 0.7;
+  if (fine) { baseCtx.lineJoin = 'round'; baseCtx.stroke(rgFine.paths(globe, W, H).states); return; }
+  if (!stateBorders.length) return;
   for (const line of stateBorders) {
     baseCtx.beginPath(); let pen = false, plon = null;
     for (const [lon, lat] of line) {
@@ -1270,7 +1358,7 @@ function cycleWind() {
 }
 function cycleExpand() {
   rangeHours = EXPAND[(EXPAND.indexOf(rangeHours) + 1) % EXPAND.length];
-  document.getElementById('expandBtn').textContent = rangeHours + 'h';
+  document.getElementById('expandBtn').textContent = rangeName();
   capeField = null; capeTried = null;                       // and the lazy CAPE surface field
   rebuildLayers();
 }
@@ -1289,15 +1377,16 @@ function renderTicks() {
   const f = primary(); const box = document.getElementById('tlTicks');
   if (!f || !f.fhours || !f.cycleISO) { box.innerHTML = ''; return; }
   const h0 = f.fhours[0], hEnd = f.fhours[f.fhours.length - 1], span = (hEnd - h0) || 1;
-  const labelStep = span <= 12 ? 3 : span <= 24 ? 6 : 12;
+  const days = span > 48, labelStep = span <= 12 ? 3 : span <= 24 ? 6 : 12;   // 5 days: a tick each 6 hours, and the day's name at midnight
   const base = new Date(f.cycleISO).getTime();
   let html = '<div class="tl-base"></div>';
   for (let h = h0; h <= hEnd; h++) {
     const x = ((h - h0) / span) * 100;
     const d = new Date(base + h * 3600e3);
-    const localH = Number(inCT(d, { hour: '2-digit', hour12: false }).replace(/\D/g, ''));
+    const localH = Number(inCT(d, { hour: '2-digit', hourCycle: 'h23' }).replace(/\D/g, ''));
     const isDay = localH === 0;                                  // local (CST) midnight
-    const isMajor = (h - h0) % labelStep === 0 || isDay;
+    const isMajor = isDay || (!days && (h - h0) % labelStep === 0);
+    if (!isMajor && days && (h - h0) % 6) continue;
     html += `<div class="tl-tick ${isMajor ? 'major' : 'minor'}${isDay ? ' day' : ''}" style="left:${x}%"></div>`;
     if (isMajor) {
       const lab = isDay ? inCT(d, { weekday: 'short' }) : inCT(d, { hour: 'numeric', hour12: true }).replace(' ', '').toLowerCase();
@@ -1548,7 +1637,7 @@ function shrinkRead(small) {
 }
 function closeRead() {
   document.getElementById('readout').hidden = true;
-  document.getElementById('stage').classList.remove('reading');
+  document.getElementById('stage').classList.remove('reading', 'full');
   lastClickLon = lastClickLat = skewTouch = null; isoDirty = true;
 }
 // While the clock moves, the numbers move with it.
@@ -1596,7 +1685,7 @@ function readGeo(geo) {
     `<button class="ro-x" aria-label="Close">✕</button></div>` +
     (roSmall ? '' : `<div class="ro-body">${body}<div id="vpSlot"></div></div>`);
   panel.hidden = false;
-  document.getElementById('stage').classList.add('reading');
+  document.getElementById('stage').classList.add('reading'); document.getElementById('stage').classList.toggle('full', !roSmall);
   applyHighlightClasses();
   if (lastClickLon !== geo.lon || lastClickLat !== geo.lat) { isoDirty = true; skewTouch = null; }          // the ring moves to the new spot
   lastClickLon = geo.lon; lastClickLat = geo.lat; roFt = ft; roAt = performance.now();
@@ -1637,12 +1726,13 @@ function drawPin() {
   isoCtx.beginPath(); isoCtx.arc(q.x, q.y, 2, 0, 2 * Math.PI); isoCtx.fillStyle = 'rgba(255,255,255,.96)'; isoCtx.fill();
 }
 // The column of air at a point: every level's wind, temperature and real height, from one small file
-// per 3 forecast hours. Only the two around the playhead are loaded.
+// per 3 forecast hours (6 past hour 48). Only the two around the playhead are loaded.
+const colSpan = (h) => { const step = h < 48 - 1e-6 ? 3 : 6, a = Math.min(120, Math.floor(h / step + 1e-6) * step); return { a, b: Math.min(120, a + step), step }; };
 const columns = new Map();                                // 'kind:run:hour' -> { frame } | { why } | { busy }
 const runOf = () => { const pf = primary(); return pf && layers[0].model !== 'euro' && pf.cycleISO ? pf.cycleISO.replace(/\D/g, '').slice(0, 10) : ''; };
 function columnNeeds() {
   const pf = primary(); if (!pf || !runOf()) return [];
-  const h = ftToFhour(pf, ft), a = Math.min(48, Math.floor(h / 3 + 1e-6) * 3), b = Math.min(48, a + 3), run = runOf();
+  const h = ftToFhour(pf, ft), { a, b } = colSpan(h), run = runOf();
   const hrs = h - a < 1e-3 || a === b ? [a] : [a, b], of = (kind, l) => l.filter((x, i) => l.indexOf(x) === i).map((x) => `${kind}:${run}:${x}`);
   return of('column', hrs.concat(0)).concat(colView === 'skew' ? of('sounding', hrs) : []);   // hour 0 carries the ground's height
 }
@@ -1666,12 +1756,12 @@ function columnAt(lon, lat) {
   const need = columnNeeds(), run = runOf(), got = need.map((k) => columns.get(k));
   const why = got.find((g) => g && g.why); if (why) return why.why;
   if (got.some((g) => !g || !g.frame)) return null;
-  const h = ftToFhour(pf, ft), a = Math.min(48, Math.floor(h / 3 + 1e-6) * 3), A = columns.get(`column:${run}:${a}`).frame, e = columns.get(`column:${run}:${Math.min(48, a + 3)}`);
-  const B = h - a < 1e-3 || !e || !e.frame ? A : e.frame, t = B === A ? 0 : (h - a) / 3, G = columns.get(`column:${run}:0`).frame;
+  const h = ftToFhour(pf, ft), { a, b, step } = colSpan(h), A = columns.get(`column:${run}:${a}`).frame, e = columns.get(`column:${run}:${b}`);
+  const B = h - a < 1e-3 || !e || !e.frame ? A : e.frame, t = B === A ? 0 : (h - a) / step, G = columns.get(`column:${run}:0`).frame;
   const L = ((lon % 360) + 360) % 360, x0 = Math.floor(L), x1 = (x0 + 1) % 360, fx = L - x0, yy = 90 - lat, y0 = Math.min(179, Math.floor(yy)), fy = yy - y0;
   const one = (p) => { const r0 = y0 * 360, r1 = r0 + 360; return (p[r0 + x0] * (1 - fx) + p[r0 + x1] * fx) * (1 - fy) + (p[r1 + x0] * (1 - fx) + p[r1 + x1] * fx) * fy; };
   const val = (k) => one(A[k]) * (1 - t) + one(B[k]) * t;
-  if (colView === 'skew') skewAir = soundingAt(run, a, t, one);
+  if (colView === 'skew') skewAir = soundingAt(run, a, b, t, one);
   const ground = G['e:sfc'] ? Math.max(0, mToFt(one(G['e:sfc']))) : 0;
   return COL.map(([key, color]) => {
     let u = val('u:' + key), v = val('v:' + key), tc = val('t:' + key);
@@ -1692,8 +1782,8 @@ function columnPanel(lon, lat) {
   return `<div class="vp">${tabs}${colView === 'hodo' ? hodograph(rows) : colView === 'skew' ? skewPanel(rows) : heightChart(rows)}</div>`;
 }
 // The air at a point for the Skew-T, ground up: { p, t, td }.
-function soundingAt(run, a, t, one) {
-  const A = columns.get(`sounding:${run}:${a}`).frame, e = columns.get(`sounding:${run}:${Math.min(48, a + 3)}`), B = t && e && e.frame ? e.frame : A, q = B === A ? 0 : t;
+function soundingAt(run, a, b, t, one) {
+  const A = columns.get(`sounding:${run}:${a}`).frame, e = columns.get(`sounding:${run}:${b}`), B = t && e && e.frame ? e.frame : A, q = B === A ? 0 : t;
   const val = (k) => one(A[k]) * (1 - q) + one(B[k]) * q, ps = val('p:sfc'), air = [{ p: ps, t: val('t:sfc'), td: Math.min(val('t:sfc'), val('d:sfc')) }];
   for (const p of [1000, 950, 925, 900, 850, 800, 750, 700, 650, 600, 550, 500, 450, 400, 350, 300, 250, 200, 150]) {
     if (p > ps - 3) continue;                               // under the ground here

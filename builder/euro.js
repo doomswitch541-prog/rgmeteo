@@ -9,7 +9,7 @@ const { httpsGet, plainReason: reasonFor, fail } = require('./fetch');
 const grib = require('./grib2');
 const { pack } = require('./windpack');
 const { LEVELS, outHeader } = require('./gfs');
-const HOST = 'data.ecmwf.int', STEP = 3, NEED = 72;         // hours come every 3; a run counts once hour 72 is up
+const HOST = 'data.ecmwf.int', STEP = 3, NEED = 144;        // hours come every 3; a run counts once hour 144 is up
 const HOURS = []; for (let h = 0; h <= NEED; h += STEP) HOURS.push(h);
 const pad = (n, w = 2) => String(n).padStart(w, '0');
 const runName = (c) => c.date + pad(c.hour);
@@ -22,7 +22,7 @@ function plainReason(e) {
 // What each level is made of: our name, ECMWF's name, GRIB category and number, then scale and offset.
 const SURFACE = [['u', '10u', 2, 2], ['v', '10v', 2, 3], ['t', '2t', 0, 0, 1, -273.15], ['mslp', 'msl', 3, null, 0.01]];
 const UPPER = [['u', 'u', 2, 2], ['v', 'v', 2, 3], ['t', 't', 0, 0, 1, -273.15], ['hgt', 'gh', 3, 5]];
-// The newest run that has hour 72 up. 404 means not yet, so it looks one run older.
+// The newest run that has hour 144 up. 404 means not yet, so it looks one run older.
 async function latestRun() {
   for (let back = 0; back < 8; back++) {
     const t = new Date(Date.now() - back * 6 * 3600e3);

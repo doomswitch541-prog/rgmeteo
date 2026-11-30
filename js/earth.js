@@ -64,7 +64,7 @@ const Earth = {
     ctx.save();
     ctx.beginPath(); ctx.arc(cx, cy, R, 0, 2 * Math.PI); ctx.clip();  // disc clip (safety)
     // --- fill pass: closed land regions, following the limb arc across horizon cuts ---
-    const rings = [];
+    const rings = this._seen = [];
     ctx.beginPath();
     for (const ring of this.land) {
       const vecs = new Array(ring.length);
@@ -87,19 +87,20 @@ const Earth = {
     }
     ctx.fillStyle = '#16242e';                         // land, a touch above the ocean value
     ctx.fill('evenodd');
-    // --- stroke pass: real coastline only (skip the synthetic horizon segments) ---
-    ctx.strokeStyle = 'rgba(140,170,190,0.5)';
-    ctx.lineWidth = 0.8;
-    ctx.beginPath();
-    for (const c of rings) {
+    ctx.restore();
+  },
+  // The coast of what draw() just filled, as one path: the real coastline only, not the horizon.
+  coast(globe) {
+    const { cx, cy, R } = globe, p = new Path2D();
+    const sx = v => cx + R * v.x, sy = v => cy - R * v.y;
+    for (const c of this._seen || []) {
       for (let i = 1; i < c.length; i++) {
         const prev = c[i - 1], cur = c[i];
         if (prev.limb && cur.limb) continue;           // horizon edge — not a coastline
-        ctx.moveTo(sx(prev), sy(prev)); ctx.lineTo(sx(cur), sy(cur));
+        p.moveTo(sx(prev), sy(prev)); p.lineTo(sx(cur), sy(cur));
       }
     }
-    ctx.stroke();
-    ctx.restore();
+    return p;
   },
 };
 window.Earth = Earth;

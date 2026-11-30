@@ -131,27 +131,28 @@ window.RG_API = (function () {
     if (!r.ok) throw new Error(r.status === 404 ? "This site doesn't have any wind on it yet." : `This site answered with error ${r.status}.`);
     return r.json();
   });
-  const fhoursFor = (hours) => { const step = hours <= 12 ? 1 : hours <= 24 ? 3 : 6, a = []; for (let h = 0; h <= hours; h += step) a.push(h); return a; };
-  const frames = new Map();                                 // file -> frame, so ranges and levels share what they have in common
-  function frameFile(f) {
-    if (!frames.has(f)) {
+  const fhoursFor = (hours) => { const step = hours <= 12 ? 1 : hours <= 48 ? 3 : 6, a = []; for (let h = 0; h <= hours; h += step) a.push(h); return a; };
+  const files = new Map();                                  // name -> the small file as it came, so ranges share hours without filling a phone's memory
+  async function frameFile(f) {
+    if (!files.has(f)) {
       const p = (async () => {
         let r;
         try { r = await fetch(HERE + f, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
         catch (_) { throw new Error("This site couldn't be reached from this device."); }
         if (r.status === 404) { kept.delete('wind'); throw new Error('A newer run just replaced this one. Try again gets it.'); }
         if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
-        try { return await rgUnpackWind(await r.blob()); } catch (e) { throw new Error(`A wind file couldn't be read (${e.message}).`); }
+        return r.blob();
       })();
-      p.catch(() => frames.delete(f));
-      frames.set(f, p);
+      p.catch(() => files.delete(f));
+      files.set(f, p);
     }
-    return frames.get(f);
+    const b = await files.get(f);
+    try { return await rgUnpackWind(b); } catch (e) { files.delete(f); throw new Error(`A wind file couldn't be read (${e.message}).`); }
   }
   async function wind(level, hours) {
     const ix = await windIndex(), fhours = fhoursFor(hours).filter((h) => ix.hours.includes(h));
     if (!/^\d{10}$/.test(ix.run)) throw new Error("This site's wind list couldn't be read.");
-    for (const k of frames.keys()) if (!k.startsWith('euro') && !k.startsWith(ix.run)) frames.delete(k);
+    for (const k of files.keys()) if (!k.startsWith('euro') && !k.startsWith(ix.run)) files.delete(k);
     const got = await Promise.all(fhours.map((h) => frameFile(`${ix.run}/${level}_f${String(h).padStart(3, '0')}.bin`)));
     const out = { header: ix.header, level, source: 'gfs', cycle: ix.run + 'z', cycleISO: ix.cycleISO, fhours, frames: got };
     const age = (Date.now() - Date.parse(ix.made)) / 3600e3;
@@ -164,7 +165,7 @@ window.RG_API = (function () {
     if (!e) throw new Error("This site hasn't made its first euro files yet.");
     if (e.why) throw new Error(e.why);
     if (!/^\d{10}$/.test(e.run)) throw new Error("This site's euro list couldn't be read.");
-    for (const k of frames.keys()) if (k.startsWith('euro') && !k.startsWith(`euro/${e.run}`)) frames.delete(k);
+    for (const k of files.keys()) if (k.startsWith('euro') && !k.startsWith(`euro/${e.run}`)) files.delete(k);
     const fhours = rgEuroHours(e.cycleISO, e.hours, t0, t1, step);
     const got = await Promise.all(fhours.map((h) => frameFile(`euro/${e.run}/${level}_f${String(h).padStart(3, '0')}.bin`)));
     return { header: ix.header, level, source: 'euro', cycleISO: e.cycleISO, fhours, frames: got };
@@ -179,7 +180,7 @@ window.RG_API = (function () {
   }
   return {
     door: 'github',
-    copy: 'GitHub 11/29, 10:13 PM',
+    copy: 'GitHub 11/30, 12:41 AM',
     hosts: HOSTS,
     geo: (file, what) => rgJSON(new URL(`../geo/${file}`, SELF).pathname, what),
     wind,
