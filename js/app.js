@@ -1,40 +1,52 @@
+// NOTE: R2D (radians→degrees) comes from globe.js — classic scripts share one global
+// scope, so re-declaring `const R2D` here is a redeclaration SyntaxError that silently
+// kills this whole file in the browser. Reuse the global; don't redeclare it.
 let baseCanvas, baseCtx, fxCanvas, fxCtx, W, H, globe;
 let ft = 0, playing = false, scrubbing = false;
 let overlay = 'none';
 let baseDirty = true;
-let zoom = 1;
+let zoom = 1;                 // globe zoom (scales the orthographic radius)
+// Pluggable base renderer. The two pages are ONE app; the ONLY difference is how the
+// globe sphere is drawn: canvas graticule sphere (#base) or the raw-WebGL lit sphere
+// (#gl). Everything else — particles, timeline, compare, overlay, readout, zoom, speed —
+// is shared. `globe` (the orthographic Globe) is the single source of truth for rotation
+// + zoom; in GL mode we mirror it onto glGlobe each frame so the two stay locked.
 let glMode = false, glGlobe = null, glCanvas = null;
-let glOvFrame = -1, glOvKind = null;
-let capeField = null;
-let canvasOvFrame = -1;
-let _ovCanvas = null;
-let _ovImg = null;
-let _ovRasterFrame = -1, _ovRasterKind = null;
-let _ovProj = null;
-const pics = {};
-let flowPic = null, flowTag = '';
-let moving = false, movedAt = 0;
-let isobars = false;
-let isoCanvas, isoCtx, isoDirty = true, isoSegs = null, isoCenters = null;
-let isoSig = null, isoCfg = null;
+let capeField = null;         // lazily-loaded SURFACE field — CAPE is a surface quantity, so the CAPE overlay pulls it from here when the primary level isn't surface
+let canvasOvFrame = -1;       // canvas page: which scalar-overlay frame is currently painted (drives baseDirty so the fill tracks the clock)
+let _ovCanvas = null;         // reused 512×256 scratch canvas for baking the scalar-overlay raster (temp/cape/wind share it)
+let _ovImg = null;            // the raster's ImageData, kept so the canvas page can bilinear-sample it without a getImageData readback
+let _ovRasterFrame = -1, _ovRasterKind = null;   // which (frame,kind) the baked raster currently holds — shared by GL upload + canvas reproject
+let _ovProj = null;           // canvas page: offscreen buffer the equirect raster is reprojected onto (then drawn up smoothed)
+const pics = {};              // radar / vapor / clouds: PictureLayer, made the first time each is picked
+let flowPic = null, flowTag = '';        // Flow: the pictures to draw at the playhead, and which ones are on the canvas now
+let moving = false, movedAt = 0;         // Flow: drawn rough while the globe is being moved, sharp once it rests
+let isobars = false;          // pressure-isobar line layer (independent of the base overlay)
+let isoCanvas, isoCtx, isoDirty = true, isoSegs = null, isoCenters = null;   // isobar overlay canvas + cache (+ H/L centers)
+let isoSig = null, isoCfg = null;   // cache key (field-kind:step:frame) + the active contour config (kind/step/ref/unit), so contours recompute only when they truly change
+// GPU wind advection (the nullschool technique): tens of thousands of particles advected in a
+// fragment shader, on their own #gpu canvas. Device-safe (WebGL1, RGBA8) with a hard CPU
+// fallback if the box can't do it. Offered only on the GL page, single-layer (compare → CPU).
 let gpuCanvas = null, gpuParticles = null, gpuAvail = false, useGPU = false;
 let gpuWindFrame = -1, gpuWasActive = false;
-let lastClickLon = null, lastClickLat = null;
+let lastClickLon = null, lastClickLat = null;    // last read point, for the vertical profile
 const ALL_LEVELS = ['surface', '850hPa', '500hPa', '250hPa'];
-const profileFields = {};
-let layers = [];
+const profileFields = {};     // level -> ParticleField, for the click-to-read vertical profile
+// Render model: `layers` = one field normally, two in compare (lower + upper), all read
+// at the SAME instant `ft` (SPEC §3: one evolving state, every view agrees).
+let layers = [];              // [{ field, mode:'speed'|'lower'|'upper', level }]
 let compare = false;
-let highlightMode = null;
-let level = 'surface';
-let upperLevel = '250hPa';
-let cities = [];
-let borders = [];
-let stateBorders = [];
-let rivers = [];
-let showStates = true, showRivers = true;
-let places = [];
+let highlightMode = null;     // in compare: 'lower'|'upper' to isolate that flow on the globe, or null
+let level = 'surface';        // single-mode level
+let upperLevel = '250hPa';    // compare: the upper level vs surface
+let cities = [];              // [{n,c,lat,lon}] for nearest-city read-out
+let borders = [];             // [[ [lon,lat], ... ]] country boundary lines (canvas globe)
+let stateBorders = [];        // state/province boundary lines (canvas globe; GL bakes them in the shader)
+let rivers = [];              // [{ name, curated, pts:[[lon,lat],...] }] river landmarks (canvas globe)
+let showStates = true, showRivers = true;   // line-layer toggles (both pages)
+let places = [];              // ranked city markers (Natural Earth populated places, pop desc)
 let showCities = true, showLandmarks = true;
-let overlaysDrawn = false;
+let overlaysDrawn = false;    // whether the #iso overlay canvas currently holds anything
 const LANDMARKS = [
   { n: 'Mt Shasta', lat: 41.41, lon: -122.19 }, { n: 'Lake Tahoe', lat: 39.09, lon: -120.03 },
   { n: 'Yosemite', lat: 37.75, lon: -119.59 }, { n: 'Mt Whitney', lat: 36.58, lon: -118.29 },
@@ -45,20 +57,20 @@ const LANDMARKS = [
   { n: 'Mt Fuji', lat: 35.36, lon: 138.73 }, { n: 'Kilimanjaro', lat: -3.07, lon: 37.35 },
   { n: 'Uluru', lat: -25.34, lon: 131.04 }, { n: 'Matterhorn', lat: 45.98, lon: 7.66 },
 ];
-let rangeHours = 24;
+let rangeHours = 24;          // forecast window; the Expand button cycles EXPAND
 const EXPAND = [12, 24, 48];
 const LOOP_MUL = [0.25, 0.5, 1, 2], LOOP_LABELS = ['0.25×', '0.5×', '1×', '2×'];
 const WIND_MUL = [0.25, 0.5, 1, 2], WIND_LABELS = ['0.25×', '0.5×', '1×', '2×'];
 const BASE_FT = 0.012;
-let loopIdx = 1;
-let windIdx = 2;
+let loopIdx = 1;   // forecast-clock speed (the timeline/radar loop)
+let windIdx = 2;   // wind-animation speed (particle streaming), default 1×
 const CORES = navigator.hardwareConcurrency || 4;
-const MEM = navigator.deviceMemory || 8;
+const MEM = navigator.deviceMemory || 8;                 // Chromium-only; undefined→8 on Firefox
 const lowPower = CORES <= 2 || MEM <= 4;
 let qScale = lowPower ? 0.5 : 1;
-const MAXDPR = lowPower ? 1 : 2;
-window.rgMaxDpr = MAXDPR;
-let frameAvg = 16, lastTs = 0, qTick = 0;
+let MAXDPR = lowPower ? 1 : 2;                           // drops to 1 by itself on a machine that's really struggling
+window.rgGlDpr = window.rgMaxDpr = Math.min(1.5, MAXDPR); // the WebGL canvases never go past 1.5, so phones stay cool
+let frameAvg = 16, lastTs = 0, qTick = 0;                // rolling frame time (ms) for the governor
 async function boot() {
   glCanvas = document.getElementById('gl');
   baseCanvas = document.getElementById('base');
@@ -71,8 +83,8 @@ async function boot() {
   if (glMode) {
     try {
       glGlobe = new GLGlobe(glCanvas);
-      loadGLMap();
-    } catch (e) {
+      loadGLMap();                        // fire, don't block the chrome
+    } catch (e) {                       // no WebGL on this box: note it, still run particles over black
       glGlobe = null;
       const n = document.getElementById('glnote');
       if (n) { n.hidden = false; n.innerHTML =
@@ -80,6 +92,7 @@ async function boot() {
         `<div class="ro-note">Wind still runs; the <a href="/rgmeteo/" style="color:var(--accent)">Flow</a> view is the full canvas globe.</div>`; }
       console.error('glglobe', e);
     }
+    // GPU particle engine — try it, fall back to the CPU ParticleField if anything's missing.
     gpuCanvas = document.getElementById('gpu');
     if (gpuCanvas) {
       try { gpuParticles = new GPUParticles(gpuCanvas); gpuAvail = true; }
@@ -87,9 +100,12 @@ async function boot() {
     }
   }
   sizeCanvases();
+  // The globe re-fits whenever its room changes: the window, the notice strip, or a button row wrapping.
   const refit = () => { const st = document.getElementById('stage'); if (st.clientWidth === W && st.clientHeight === H) return; sizeCanvases(); clearFx(); baseDirty = true; isoDirty = true; };
   window.addEventListener('resize', refit);
   if (window.ResizeObserver) new ResizeObserver(refit).observe(document.getElementById('stage'));
+  const badge = document.getElementById('copyBadge');
+  if (badge) badge.hidden = RG_API.door !== 'local';        // the main copy wears no badge
   buildLevelButtons();
   buildLayersMenu();
   bind('compareBtn', 'onclick', toggleCompare); syncCompareBtn();
@@ -102,15 +118,18 @@ async function boot() {
   bind('expandBtn', 'onclick', cycleExpand);
   const eb = document.getElementById('expandBtn'); if (eb) eb.textContent = rangeHours + 'h';
   document.getElementById('readout').addEventListener('click', (e) => {
-    const r = e.target.closest('.ro-row.cmp'); if (r) setHighlight(r.dataset.mode);
+    if (e.target.closest('.ro-x')) return closeRead();
+    if (e.target.closest('.ro-sum')) return shrinkRead(!roSmall);
+    const r = e.target.closest('.ro-row.cmp'); if (r) setHighlight(r.dataset.mode);   // tap a Compare row to light up that flow
   });
   bind('zoomIn', 'onclick', () => setZoom(zoom * 1.25));
   bind('zoomOut', 'onclick', () => setZoom(zoom / 1.25));
   wireTimeline();
+  wireTouches();
   wirePointer();
   loadStation();
   RG_API.geo('cities.json', 'city names').then(c => { cities = c; }).catch(() => mapMissing('city names'));
-  RG_API.geo('places.json', 'city markers').then(p => { places = p; isoDirty = true; }).catch(() => mapMissing('city markers'));
+  RG_API.geo('places.json', 'city markers').then(p => { places = p; isoDirty = true; }).catch(() => mapMissing('city markers'));   // both pages
   if (!glMode) {
     const loadLines = (file, name, sink, wrap) => RG_API.geo(file, name).then(g => {
       for (const f of g.features) {
@@ -124,8 +143,12 @@ async function boot() {
     loadLines('states-50m.json', 'state borders', stateBorders);
     loadLines('rivers.json', 'rivers', rivers, (l, p) => ({ name: p.name, kind: p.kind || 'river', pts: l }));
   }
+  // Paint the globe IMMEDIATELY — don't wait on the network. In canvas mode the loop
+  // renders the sphere + graticule at once (land pops in when Earth.load resolves); in GL
+  // mode the shader sphere is already up. Particles arrive when the field loads.
+  // (Regression fix: we used to await the ~5s GFS fetch before first paint → blank screen.)
   if (glMode) { syncGL(); if (glGlobe) glGlobe.render(); }
-  else { drawBase(); baseDirty = false; setInterval(() => { baseDirty = true; }, 60000); }
+  else { drawBase(); baseDirty = false; setInterval(() => { baseDirty = true; }, 60000); }  // advance the canvas terminator each minute
   requestAnimationFrame(loop);
   if (!glMode) Earth.load().then(() => { baseDirty = true; }).catch(e => { mapMissing('land'); console.error('earth load', e); });
   rebuildLayers().then(warmup).catch(e => {
@@ -133,6 +156,7 @@ async function boot() {
     console.error('field load', e);
   });
 }
+// Map files live on this server. Any that don't load get named in one notice.
 const mapLost = new Set();
 function mapMissing(name) {
   mapLost.add(name);
@@ -142,30 +166,50 @@ async function loadGLMap() {
   try { for (const name of await glGlobe.loadLand()) mapMissing(name); }
   catch (e) { mapMissing('land'); console.warn('land/borders load', e); }
 }
+// Anything that came from outside gets escaped before it goes into markup.
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// Optional-element bind: the two pages share this app but may differ slightly in chrome.
 function bind(id, ev, fn) { const el = document.getElementById(id); if (el) el[ev] = fn; }
+// Mirror the source-of-truth Globe orientation + zoom onto the WebGL sphere.
 function syncGL() {
   if (!glGlobe) return;
   glGlobe.lon0 = globe.lon0 * D2R;
   glGlobe.lat0 = globe.lat0 * D2R;
   glGlobe.setZoom(zoom);
 }
+// Drive the GL data overlays (temperature / CAPE / wind color) from the SAME playhead the wind uses,
+// so every layer agrees on one instant (MeteoEarth-style). Textures rebuild only when the
+// relevant frame changes, not every animation frame — cheap on the iGPU.
+// The scalar base maps — temperature, CAPE (instability), wind speed — all flow through ONE
+// path: bake an equirect RGBA raster from the shared ramp (rgRamps) and upload it to the
+// overlay texture slot. The shader honors the raster's alpha (0.62 × a), so temp reads as a
+// solid map while CAPE/wind fade in only where the air is unstable / the jet is fast.
 const SCALAR = { temp: 1, cape: 1, wind: 1 };
 function updateGLOverlay() {
   glGlobe.overlayOn = false;
-  if (SCALAR[overlay]) {
-    const pf = primary();
-    if (pf && pf.frames && pf.nFrames) {
-      const f0 = Math.floor(ft) % pf.nFrames;
-      if (f0 !== glOvFrame || overlay !== glOvKind) {
-        if (ensureRaster(f0)) { glGlobe.setOverlayRaster(_ovCanvas); glOvFrame = f0; glOvKind = overlay; }
-      }
-    }
-    glGlobe.overlayOn = glOvKind === overlay && glOvFrame >= 0;
-  } else {
-    glOvFrame = -1; glOvKind = null;
-  }
+  const pf = primary();
+  if (!SCALAR[overlay] || !pf || !pf.nFrames) return;
+  const { f0, f1, t } = hoursAround(pf), tag = (k) => `${overlay}:${fieldNo}:${k}`;
+  glGlobe.overlayOn = glGlobe.scalar({ tag: tag(f0), f: f0 }, { tag: tag(f1), f: f1 }, t, (k) => { const src = scalarSource(k); return src ? buildOverlayRaster(src) : null; });
 }
+// The two real hours around the playhead, and how far it is between them.
+let fieldNo = 0;                                       // goes up with every new field, so nothing old is reused
+function hoursAround(pf) {
+  const f0 = Math.min(Math.floor(ft), pf.nFrames - 1), f1 = Math.min(f0 + 1, pf.nFrames - 1);
+  return { f0, f1, t: f1 === f0 ? 0 : ft - Math.floor(ft) };
+}
+const QUARTERS = 4;                                    // canvas color maps and contours move in quarters of the way between hours
+const quarter = (t) => Math.min(QUARTERS - 1, Math.floor(t * QUARTERS + 1e-6)) / QUARTERS;
+function between(a, b, q) {
+  if (!q || a === b) return a;
+  const o = new Float32Array(a.length);
+  for (let i = 0; i < o.length; i++) o[i] = a[i] + (b[i] - a[i]) * q;
+  return o;
+}
+// Resolve the current overlay kind to a scalar grid for frame `f0`: the raw array + its ramp +
+// the field header that indexes it. temp/cape come straight off the decoded frame; wind speed
+// is derived (|u,v|). CAPE lives on the SURFACE frame — if the primary level isn't surface we
+// pull it from a lazily-loaded surface field (kicked off here, painted once it arrives).
 function scalarSource(f0) {
   const pf = primary();
   if (!pf || !pf.frames || !pf.nFrames) return null;
@@ -190,7 +234,7 @@ function scalarSource(f0) {
       noteOverlay("CAPE isn't in this run's file, so there's no color map.");
       return null;
     }
-    loadCapeField();
+    loadCapeField();                                   // not surface + not loaded yet (or from another run) → fetch it once
     return null;
   }
   return null;
@@ -198,11 +242,16 @@ function scalarSource(f0) {
 function noteOverlay(text, retry = null) {
   if (text) rgNotices.set('overlay', { text, retry }); else rgNotices.clear('overlay');
 }
+// Two fields can share the playhead only when they're the same run and the same hours.
 function sameRun(a, b) {
   return !!(a && b && a.cycleISO === b.cycleISO && a.fhours && b.fhours &&
     a.fhours.length === b.fhours.length && a.fhours.every((h, i) => h === b.fhours[i]));
 }
-let capeTried = null;
+// Fetch the surface field once for the CAPE overlay (when the primary level isn't surface).
+// Cached; cleared on Expand (fhours change) alongside the profile fields. Repaints when ready.
+// A fetch that didn't work stays that way until Try again or a new level, because this gets
+// asked for on every drawn frame and NOAA shouldn't hear from us sixty times a second.
+let capeTried = null;                                  // the run (cycle + range) CAPE was last asked for
 function loadCapeField() {
   const pf = primary(), run = pf && pf.cycleISO + ':' + pf.fhours.join(',');
   if (loadCapeField._busy || !pf || capeTried === run) return;
@@ -213,11 +262,14 @@ function loadCapeField() {
       noteOverlay(`CAPE came from a different run (${runLabel(got.cycleISO)}) than the wind (${runLabel(primary().cycleISO)}), so it isn't drawn.`, retryCape);
       return;
     }
-    capeField = got; glOvFrame = -1; canvasOvFrame = -1; baseDirty = true;
+    capeField = got; fieldNo++; canvasOvFrame = -1; baseDirty = true;
   }).catch(e => noteOverlay(`CAPE isn't fetching. ${e.message}`, retryCape))
     .finally(() => { loadCapeField._busy = false; });
 }
-function retryCape() { capeTried = null; capeField = null; glOvFrame = -1; canvasOvFrame = -1; baseDirty = true; loadCapeField(); }
+function retryCape() { capeTried = null; capeField = null; fieldNo++; canvasOvFrame = -1; baseDirty = true; loadCapeField(); }
+// Bake an equirect (512×256) RGBA raster from a scalar grid + ramp. Bilinear in the grid,
+// ramp maps value→[r,g,b,a] with alpha carrying the fade. Same math as GLGlobe.setTempField,
+// but ramp-driven and reused on BOTH pages (GL uploads it; the canvas fill uses sampleGrid).
 function buildOverlayRaster(src) {
   const TW = 512, TH = 256;
   if (!_ovCanvas) { _ovCanvas = document.createElement('canvas'); _ovCanvas.width = TW; _ovCanvas.height = TH; }
@@ -238,46 +290,60 @@ function buildOverlayRaster(src) {
     }
   }
   tx.putImageData(img, 0, 0);
-  _ovImg = img;
+  _ovImg = img;                 // keep for the canvas reproject (bilinear-sampled directly)
   return _ovCanvas;
 }
-function ensureRaster(f0) {
-  if (f0 === _ovRasterFrame && overlay === _ovRasterKind && _ovImg) return _ovImg;
-  const src = scalarSource(f0);
-  if (!src) return null;
-  buildOverlayRaster(src);
-  _ovRasterFrame = f0; _ovRasterKind = overlay;
+// Bake the scalar raster for frame `f0` only when the (frame,kind) actually changes — the bake
+// is shared by the GL upload and the canvas reproject, so the day's field is rasterized once no
+// matter which page is up. Returns the ImageData (or null if the source isn't loaded yet).
+function ensureRaster(pf) {
+  const { f0, f1, t } = hoursAround(pf), q = quarter(t), key = `${fieldNo}:${f0}:${q}`;
+  if (key === _ovRasterFrame && overlay === _ovRasterKind && _ovImg) return _ovImg;
+  const a = scalarSource(f0), b = q ? scalarSource(f1) : a;
+  if (!a || !b) return null;
+  buildOverlayRaster({ arr: between(a.arr, b.arr, q), ramp: a.ramp, header: a.header });
+  _ovRasterFrame = key; _ovRasterKind = overlay;
   return _ovImg;
 }
+// The 2D overlay canvas (#iso, both pages) hosts the vector overlays that need reprojecting on
+// view/frame change: pressure isobars + H/L, city markers, and landmark markers. All redraw
+// together, gated by isoDirty, so they stay cheap (no per-animation-frame reprojection).
 function drawOverlays() {
   if (!isoCtx) return;
-  const anyOn = isobars || showCities || showLandmarks;
+  const anyOn = isobars || showCities || showLandmarks || lastClickLon !== null;
   if (!anyOn) { if (overlaysDrawn) { isoCtx.clearRect(0, 0, W, H); overlaysDrawn = false; isoSegs = null; } return; }
   const pf = primary();
   if (isobars && pf && pf.frames && pf.nFrames) {
-    const f0 = Math.floor(ft) % pf.nFrames;
+    const { f0, f1, t } = hoursAround(pf), q = quarter(t);
     const cfg = isobarConfig(pf, f0);
-    const sig = cfg ? cfg.kind + ':' + cfg.step + ':' + f0 : 'none';
-    if (sig !== isoSig) {
+    const sig = cfg ? `${cfg.kind}:${cfg.step}:${fieldNo}:${f0}:${q}` : 'none';
+    if (sig !== isoSig) {                                   // recompute contours + centers only when field/step/frame changes
       isoCfg = cfg;
+      if (cfg && q) { const n = isobarConfig(pf, f1); if (n && n.kind === cfg.kind) cfg.field = between(cfg.field, n.field, q); }
       if (cfg) {
-        isoSegs = rgIsobarSegments(cfg.field, pf.header, { step: cfg.step, majorEvery: cfg.majorEvery });
+        isoSegs = rgIsobarSegments(cfg.field, pf.header, { step: cfg.step });
         isoCenters = rgPressureCenters(cfg.field, pf.header, cfg.kind === 'hgt' ? { prom: 18, cap: 40 } : { prom: 4, cap: 40 });
-      } else { isoSegs = []; isoCenters = []; }
+      } else { isoSegs = null; isoCenters = []; }
       isoSig = sig; isoDirty = true;
     }
   }
-  if (!isoDirty) return;
+  if (!isoDirty) return;                                    // otherwise reuse what's on the canvas
   isoDirty = false; overlaysDrawn = true;
   isoCtx.clearRect(0, 0, W, H);
   if (isobars && isoSegs) drawIsobarLines();
+  // Cities + landmarks share ONE declutter set so their labels never pile up. Landmarks are
+  // placed first (curated → priority), then cities fill the gaps around them.
   const placed = [];
   if (showLandmarks) drawLandmarks(placed);
   if (showCities) drawCities(placed);
+  if (lastClickLon !== null) drawPin();
 }
+// Pick what to contour and how, from the current level + frame. SURFACE → MSLP isobars (2 hPa,
+// bold every 20, ref 1013 for the tint). An UPPER level with a height field → geopotential-height
+// contours (30 m, or 20 m zoomed; bold every 120; ref = field mean). Returns null if no field.
 function isobarConfig(pf, f0) {
   const fr = pf.frames[f0]; if (!fr) return null;
-  const lvl = layers[0] ? layers[0].level : level;
+  const lvl = layers[0] ? layers[0].level : level;          // the level that's really drawn, not the button last pressed
   if (lvl !== 'surface' && fr.hgt) {
     const step = zoom >= 2.4 ? 20 : 30;
     let s = 0, n = 0; for (const v of fr.hgt) if (isFinite(v)) { s += v; n++; }
@@ -289,58 +355,72 @@ function isobarConfig(pf, f0) {
 function drawIsobarLines() {
   const cfg = isoCfg; if (!cfg) return;
   isoCtx.lineCap = 'round'; isoCtx.lineJoin = 'round';
-  const NB = 7, ref = cfg.ref, scale = cfg.tintScale;
+  const NB = 7, ref = cfg.ref, scale = cfg.tintScale;       // tint bins low→high
   const binOf = (lv) => ref == null ? (NB - 1) >> 1 : Math.max(0, Math.min(NB - 1, Math.round(((Math.max(-1, Math.min(1, (lv - ref) / scale))) + 1) / 2 * (NB - 1))));
-  const thin = [], bold = [], halo = new Path2D(), labSegs = [];
+  const thin = [], bold = [], halo = new Path2D();
   for (let k = 0; k < NB; k++) { thin.push(new Path2D()); bold.push(new Path2D()); }
-  for (const s of isoSegs) {
-    const a = globe.project(s.a[0], s.a[1]), b = globe.project(s.b[0], s.b[1]);
-    if (!a.visible || !b.visible) continue;
-    if (Math.hypot(b.x - a.x, b.y - a.y) > 40) continue;
-    const bin = binOf(s.lv), path = (s.major ? bold : thin)[bin];
-    path.moveTo(a.x, a.y); path.lineTo(b.x, b.y);
-    halo.moveTo(a.x, a.y); halo.lineTo(b.x, b.y);
-    labSegs.push([a.x, a.y, b.x, b.y, s.lv, s.major ? 2 : (Math.round(s.lv) % cfg.labeledEvery === 0 ? 1 : 0)]);
+  // Every line can carry a label (ranked bold=2 > labeled step=1 > fine=0); the screen is divided into
+  // cells and each cell keeps its best one, so long sweeping lines get numbers too.
+  const CELL = Math.max(58, 96 - zoom * 10), best = new Map();
+  const { cx, cy, R } = globe, sl = Math.sin(globe.lon0 * D2R), cl = Math.cos(globe.lon0 * D2R), sp = Math.sin(globe.lat0 * D2R), cp = Math.cos(globe.lat0 * D2R);
+  const { n, v, lv } = isoSegs;
+  for (let k = 0, o = 0; k < n; k++, o += 6) {
+    const z1 = cp * (v[o] * sl + v[o + 2] * cl) + sp * v[o + 1], z2 = cp * (v[o + 3] * sl + v[o + 5] * cl) + sp * v[o + 4];
+    if (z1 < 0 || z2 < 0) continue;                         // around the back
+    const ax = cx + R * (v[o] * cl - v[o + 2] * sl), bx = cx + R * (v[o + 3] * cl - v[o + 5] * sl);
+    if ((ax < -30 && bx < -30) || (ax > W + 30 && bx > W + 30)) continue;
+    const ay = cy - R * (cp * v[o + 1] - sp * (v[o] * sl + v[o + 2] * cl)), by = cy - R * (cp * v[o + 4] - sp * (v[o + 3] * sl + v[o + 5] * cl));
+    if ((ay < -30 && by < -30) || (ay > H + 30 && by > H + 30)) continue;
+    const level = lv[k], isBold = Math.round(level) % cfg.majorEvery === 0;
+    if (moving && !isBold && Math.round(level) % cfg.labeledEvery) continue;   // while it's being dragged: the main lines only
+    const path = (isBold ? bold : thin)[binOf(level)];
+    path.moveTo(ax, ay); path.lineTo(bx, by);
+    if (moving) continue;
+    halo.moveTo(ax, ay); halo.lineTo(bx, by);
+    const mx = (ax + bx) / 2, my = (ay + by) / 2, gx = Math.floor(mx / CELL), gy = Math.floor(my / CELL), key = gx * 4096 + gy;
+    const rank = isBold ? 2 : Math.round(level) % cfg.labeledEvery === 0 ? 1 : 0;
+    const dist = (mx - (gx + 0.5) * CELL) ** 2 + (my - (gy + 0.5) * CELL) ** 2, was = best.get(key);
+    if (!was || rank > was.rank || (rank === was.rank && dist < was.dist)) best.set(key, { mx, my, lv: level, rank, dist, dx: bx - ax, dy: by - ay });
   }
   const tintCss = (bin, alpha) => {
-    const t = (bin / (NB - 1)) * 2 - 1;
+    const t = (bin / (NB - 1)) * 2 - 1;                     // -1 low .. +1 high
     const r = 210 + t * 44, g = 224 - Math.abs(t) * 52, bl = 240 - t * 78;
     return `rgba(${r | 0},${Math.max(120, g) | 0},${Math.max(150, bl) | 0},${alpha})`;
   };
-  isoCtx.strokeStyle = 'rgba(6,12,20,0.55)'; isoCtx.lineWidth = 2.3; isoCtx.stroke(halo);
+  isoCtx.strokeStyle = 'rgba(6,12,20,0.55)'; isoCtx.lineWidth = 2.3; if (!moving) isoCtx.stroke(halo);      // contrast under-layer
   for (let k = 0; k < NB; k++) { isoCtx.strokeStyle = tintCss(k, 0.62); isoCtx.lineWidth = 0.9; isoCtx.stroke(thin[k]); }
   for (let k = 0; k < NB; k++) { isoCtx.strokeStyle = tintCss(k, 0.95); isoCtx.lineWidth = 1.8; isoCtx.stroke(bold[k]); }
-  drawIsobarLabels(labSegs);
+  if (!moving) drawIsobarLabels(best);
   drawPressureCenters();
 }
-function drawIsobarLabels(labSegs) {
+// hPa labels on the 4-hPa isobars (major ones bolder) — placed with a minimum screen spacing
+// so contours stay readable, oriented along the line, dark halo for legibility over any base.
+// Spacing tightens and the cap rises as you zoom in, so a busy low shows plenty of readings
+// up close but doesn't clutter the whole-globe view.
+// Even label coverage: divide the screen into cells and place at most ONE label per cell, so
+// every region that has a contour gets a number instead of the labels clustering near the H/L.
+// Within a cell prefer the higher-rank line (major > 4-mb > fine) nearest the cell centre. Heights
+// labeled in decameters (chart convention). Cell size shrinks with zoom → denser labels up close.
+function drawIsobarLabels(best) {
   const isHgt = isoCfg && isoCfg.kind === 'hgt';
-  const CELL = Math.max(58, 96 - zoom * 10), best = new Map();
-  for (const seg of labSegs) {
-    const ax = seg[0], ay = seg[1], bx = seg[2], by = seg[3], lv = seg[4], rank = seg[5];
-    const mx = (ax + bx) / 2, my = (ay + by) / 2;
-    const cx = Math.floor(mx / CELL), cy = Math.floor(my / CELL), key = cx + ',' + cy;
-    const dist = (mx - (cx + 0.5) * CELL) ** 2 + (my - (cy + 0.5) * CELL) ** 2;
-    const prev = best.get(key);
-    if (!prev || rank > prev.rank || (rank === prev.rank && dist < prev.dist)) {
-      let ang = Math.atan2(by - ay, bx - ax); if (ang > Math.PI / 2) ang -= Math.PI; if (ang < -Math.PI / 2) ang += Math.PI;
-      best.set(key, { mx, my, lv, rank, ang, dist });
-    }
-  }
   isoCtx.textAlign = 'center'; isoCtx.textBaseline = 'middle';
   for (const c of best.values()) {
     const lab = isHgt ? String(Math.round(c.lv / 10)) : String(Math.round(c.lv)), isMaj = c.rank === 2;
     isoCtx.font = (isMaj ? '700 11px' : '600 10px') + ' ui-monospace, Menlo, monospace';
-    isoCtx.save(); isoCtx.translate(c.mx, c.my); isoCtx.rotate(c.ang);
+    let ang = Math.atan2(c.dy, c.dx); if (ang > Math.PI / 2) ang -= Math.PI; if (ang < -Math.PI / 2) ang += Math.PI;
+    isoCtx.save(); isoCtx.translate(c.mx, c.my); isoCtx.rotate(ang);
     isoCtx.lineWidth = 3; isoCtx.strokeStyle = 'rgba(6,12,18,0.85)'; isoCtx.strokeText(lab, 0, 0);
     isoCtx.fillStyle = isMaj ? 'rgba(240,247,255,0.96)' : 'rgba(224,234,244,0.86)'; isoCtx.fillText(lab, 0, 0);
     isoCtx.restore();
   }
 }
+// 3-hour mean-sea-level pressure change (mb) at a point: now − 3 h ago, read off the same field.
+// Null if the loaded window can't look back 3 h. Negative = FALLING (deepening / stormy), positive
+// = RISING (building / clearing) — the classic barometric-tendency read a forecaster watches.
 function mslpTendency3h(field, lon, lat) {
   if (!field || !field.fhours) return null;
   const pastH = ftToFhour(field, ft) - 3;
-  if (pastH < field.fhours[0]) return null;
+  if (pastH < field.fhours[0]) return null;                 // no 3-h-ago frame in the window yet
   const a = field.sample(lon, lat, fhourToFt(field, pastH)), b = field.sample(lon, lat, ft);
   if (a.mslp === undefined || b.mslp === undefined) return null;
   return b.mslp - a.mslp;
@@ -362,7 +442,7 @@ function drawPressureCenters() {
     stamp(String(Math.round(c.val)), q.x, yy, 'rgba(226,236,246,0.9)', '600 10px ui-monospace, Menlo, monospace', 3);
     if (showTend) {
       const tend = mslpTendency3h(pf, c.lon, c.lat);
-      if (tend !== null && Math.abs(tend) >= 0.3) {
+      if (tend !== null && Math.abs(tend) >= 0.3) {          // falling = warm (stormy), rising = cool
         yy += 12;
         stamp((tend > 0 ? '↑' : '↓') + Math.abs(tend).toFixed(1), q.x, yy,
           tend > 0 ? 'rgba(150,200,255,0.96)' : 'rgba(255,170,120,0.98)', '700 10px ui-monospace, Menlo, monospace', 3);
@@ -374,9 +454,12 @@ function drawPressureCenters() {
     }
   }
 }
+// City markers — dot + label. Population-tiered: only the biggest show when zoomed out, more
+// appear as you zoom in (MeteoEarth-style), plus a screen-spacing declutter so labels never
+// pile up. `places` is pop-descending, so we can stop as soon as we drop below the tier.
 function drawCities(placed) {
   if (!places.length) return;
-  const minPop = zoom >= 3.2 ? 120 : zoom >= 2.2 ? 350 : zoom >= 1.35 ? 900 : 2600;
+  const minPop = zoom >= 3.2 ? 120 : zoom >= 2.2 ? 350 : zoom >= 1.35 ? 900 : 2600;   // thousands
   const MIN = 46, cap = placed.length + 90;
   isoCtx.textAlign = 'left'; isoCtx.textBaseline = 'middle'; isoCtx.font = '600 11px Inter, system-ui, sans-serif';
   for (const c of places) {
@@ -393,6 +476,9 @@ function drawCities(placed) {
     isoCtx.fillStyle = 'rgba(240,244,250,0.95)'; isoCtx.fillText(c.n, q.x + 5, q.y);
   }
 }
+// Landmark markers — a small green triangle + label for each curated landmark in view.
+// Shares the declutter set with cities (passed in) so labels don't overlap; when two
+// landmarks crowd at low zoom one waits until you zoom in.
 function drawLandmarks(placed) {
   const MIN = 42;
   isoCtx.textAlign = 'left'; isoCtx.textBaseline = 'middle'; isoCtx.font = '600 11px Inter, system-ui, sans-serif';
@@ -408,6 +494,8 @@ function drawLandmarks(placed) {
     isoCtx.fillStyle = 'rgba(206,238,206,0.96)'; isoCtx.fillText(m.n, q.x + 6, q.y);
   }
 }
+// Radar, water vapor and clouds ride the master clock on both pages. They're real scans, so
+// outside their window nothing is drawn and the strip says which hours there are.
 const PIC_SAY = {
   radar: { name: 'Radar', is: 'is', isnt: "isn't", what: 'scans', mode: 1 },
   vapor: { name: 'Water vapor', is: 'is', isnt: "isn't", what: 'pictures', mode: 2 },
@@ -415,6 +503,7 @@ const PIC_SAY = {
 };
 const clock = (ms) => inCT(new Date(ms), { hour: 'numeric', minute: '2-digit' });
 const playheadMs = () => { const pf = primary(); return pf && pf.cycleISO ? validDate(pf, ft).getTime() : Date.now(); };
+// Phones get the half-size pictures; so does anything that can't hold the big texture.
 function picSize() {
   const touch = window.matchMedia && matchMedia('(pointer: coarse)').matches;
   if ((touch && Math.min(screen.width, screen.height) < 700) || lowPower) return 'phone';
@@ -441,13 +530,14 @@ function syncPictures() {
       const f = at[name];
       if (f) glGlobe.picFrame(name, f.a, f.b, f.mix, f.box, f.marks); else glGlobe.picOff(name);
     }
+    if (say.mode === 2 && at.world) glGlobe.picMatch = [p.match(at.world.a, at.region && at.region.a), p.match(at.world.b, at.region && at.region.b)];
     glGlobe.picMode = at.world || at.region ? say.mode : 0;
   } else if (!glMode) {
-    const near = (f) => (f ? (f.mix < 0.5 ? f.a : f.b) : null);
+    const near = (f) => (f ? (f.mix < 0.5 ? f.a : f.b) : null);        // Flow draws the nearer one; it doesn't crossfade
     const w = near(at.world), r = near(at.region), tag = (w ? w.tag : '') + '|' + (r ? r.tag : '');
     if (tag !== flowTag) {
       flowTag = tag; baseDirty = true;
-      flowPic = w || r ? { mode: say.mode, world: w, region: r, box: r ? at.region.box : null, marks: r ? at.region.marks : true } : null;
+      flowPic = w || r ? { mode: say.mode, world: w, region: r, box: r ? at.region.box : null, marks: r ? at.region.marks : true, match: p.match(w, r) } : null;
     }
   }
   const drawn = at.world || at.region;
@@ -472,6 +562,8 @@ function picNotice(say, p, win, inside, slow, at) {
   else rgNotices.clear('pic');
 }
 function retryPictures() { if (pics[overlay]) pics[overlay].retry(); }
+// Flow: lay the finished pictures on the canvas sphere. Only the part of the globe that's on
+// screen, at a size the machine can afford, rough while it's being dragged.
 let _pv = null, _pcv = null;
 function drawPictures() {
   if (!flowPic) return;
@@ -481,7 +573,7 @@ function drawPictures() {
   const cap = moving || playing ? 70000 : lowPower ? 260000 : 620000;
   const s = Math.min(1.5, Math.sqrt(cap / (w * h))), bw = Math.max(2, Math.round(w * s)), bh = Math.max(2, Math.round(h * s));
   const key = [globe.lon0, globe.lat0, R, cx, cy, bw, bh, W, H].join();
-  if (!_pv || _pv.key !== key) {
+  if (!_pv || _pv.key !== key) {                          // where every pixel is on the earth; kept until the view moves
     const n = bw * bh, lon = new Float32Array(n), lat = new Float32Array(n);
     const sp = Math.sin(globe.lat0 * D2R), cp = Math.cos(globe.lat0 * D2R);
     for (let j = 0, k = 0; j < bh; j++) {
@@ -505,7 +597,7 @@ function drawPictures() {
   const bx = box ? box[0] : 0, by = box ? box[1] : 0, gx = rp ? rp.width / (box[2] - box[0]) : 0, gy = rp ? rp.height / (box[1] - box[3]) : 0;
   const mode = flowPic.mode, k = mode === 3 ? 0.92 : 0.95, feather = mode === 1 ? 0.15 : 1.5;
   const c = [0, 0, 0, 0];
-  const take = (p, fx, fy, wrap) => {
+  const take = (p, fx, fy, wrap) => {                     // bilinear, weighted by alpha -> premultiplied
     const x = Math.floor(fx), y = Math.floor(fy), tx = fx - x, ty = fy - y, d = p.data, PW = p.width, PH = p.height;
     c[0] = c[1] = c[2] = c[3] = 0;
     for (let q = 0; q < 4; q++) {
@@ -531,12 +623,13 @@ function drawPictures() {
     }
     if (wp && seen < 1) {
       take(wp, (lo + 180) / 360 * wp.width - 0.5, (90 - la) / 180 * wp.height - 0.5, true);
+      if (mode === 2) for (let z = 0; z < 3; z++) c[z] = Math.max(0, Math.min(255 * c[3], c[z] * flowPic.match.k + flowPic.match.c * c[3]));   // grays matched to the regional picture
       const q = 1 - seen;
       r += c[0] * q; g += c[1] * q; b += c[2] * q; a += c[3] * q;
       if (c[3] > 30) any = 1;
     }
     if (a >= 1.5) { od[o] = r / a; od[o + 1] = g / a; od[o + 2] = b / a; od[o + 3] = a * k; }
-    else if (mode === 1 && inbox > 0 && any < 1) od[o + 3] = 87 * inbox * (1 - any);
+    else if (mode === 1 && inbox > 0 && any < 1) od[o + 3] = 87 * inbox * (1 - any);    // no radar reaches here
   }
   octx.putImageData(img, 0, 0);
   baseCtx.save();
@@ -545,11 +638,13 @@ function drawPictures() {
   baseCtx.drawImage(_pcv, x0, y0, w, h);
   baseCtx.restore();
 }
-function viewMoved() { if (flowPic) { moving = true; movedAt = performance.now(); } }
+function viewMoved() { moving = true; movedAt = performance.now(); }
 function sizeCanvases() {
   const stage = document.getElementById('stage');
   const dpr = Math.min(window.devicePixelRatio || 1, MAXDPR);
   W = stage.clientWidth; H = stage.clientHeight;
+  // 2D canvases (base if present, always fx) get a dpr transform; the GL canvas just
+  // gets a backing-store size (its shader reads .width/.height directly).
   for (const c of [baseCanvas, isoCanvas, fxCanvas]) {
     if (!c) continue;
     c.width = W * dpr; c.height = H * dpr;
@@ -557,10 +652,11 @@ function sizeCanvases() {
     c.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
   }
   if (glCanvas) {
-    glCanvas.width = W * dpr; glCanvas.height = H * dpr;
+    const gd = Math.min(dpr, 1.5);
+    glCanvas.width = Math.round(W * gd); glCanvas.height = Math.round(H * gd);
     glCanvas.style.width = W + 'px'; glCanvas.style.height = H + 'px';
   }
-  if (gpuCanvas) {
+  if (gpuCanvas) {                                    // GPUParticles.resize() owns its backing store
     gpuCanvas.style.width = W + 'px'; gpuCanvas.style.height = H + 'px';
     if (gpuParticles) gpuParticles.resize();
   }
@@ -575,24 +671,30 @@ function setZoom(z) {
   const R = Math.min(W, H) * 0.46 * zoom;
   globe.resize(W / 2, H / 2, R);
   syncGL(); viewMoved();
-  for (const L of layers) L.field.setCount(layerCount());
-  updateWindRegion();
+  for (const L of layers) L.field.setCount(layerCount());   // keep arrow density as we zoom in
+  updateWindRegion();                                        // and concentrate them where we're looking
   baseDirty = true; isoDirty = true; clearFx();
 }
+// As zoom rises, shrink the particle spawn area to the viewed region so the wind reads more
+// granular/local; at low zoom it spans the whole globe. Center follows the globe rotation.
 function updateWindRegion() {
-  const span = 360 / zoom;
-  for (const L of layers) L.field.setRegion(globe.lon0, globe.lat0, span);
+  const box = viewBox(), r = reach();
+  for (const L of layers) { L.field.setRegion(box); L.field.reach = r; }
 }
+/* ---- field loading ---- */
 async function fetchField(lvl) {
   const d = await RG_API.wind(lvl, rangeHours);
   if (!d.frames || !d.frames.length) throw new Error('The run came back with no hours in it.');
   return d;
 }
+// "12z run (Sun 6:00 AM CST)"
 function runLabel(iso) {
   const d = new Date(iso);
   return `${String(d.getUTCHours()).padStart(2, '0')}z run (${inCT(d, { weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' })})`;
 }
 const hoursOld = (iso) => { const h = Math.round((Date.now() - new Date(iso)) / 3600e3); return h === 1 ? '1 hour old' : h + ' hours old'; };
+// One line for whatever didn't come in. `bad` = levels with nothing to draw, `old` = levels
+// drawn from a saved run because NOAA isn't answering, `split` = Compare's two runs differ.
 function gfsNotice(bad, old, split) {
   const names = (a) => a.map(x => lvlLabel(x.level)).join(' and ');
   const parts = [];
@@ -607,15 +709,37 @@ function retryGfs() {
   capeField = null; capeTried = null;
   rebuildLayers();
 }
-const baseCount = () => Math.round((W * H > 900000 ? 4200 : 2800) * qScale);
+// How many arrows: by how much globe is really on screen, so a phone isn't buried in dots and a
+// close view gets all of them. Half of a whole globe is around the back, hence the 2.
 function layerCount() {
-  const mult = Math.min(zoom, 2.5);
-  return Math.round((compare ? baseCount() * 0.62 : baseCount()) * mult);
+  const seen = Math.min(Math.PI * globe.R * globe.R, W * H), whole = !viewBox();
+  const n = Math.max(650, Math.min(4200, seen * 0.0095)) * (whole ? 2 : 1.45);
+  return Math.round((compare ? n * 0.62 : n) * qScale);
 }
+// The part of the world the screen is looking at, in degrees; null when the whole disc shows.
+function viewBox() {
+  const hx = W / 2 / globe.R, hy = H / 2 / globe.R;
+  if (hx >= 0.97 || hy >= 1.25) { if (hx >= 0.97 && hy >= 0.97) return null; }
+  const h = Math.min(180, 2 * Math.asin(Math.min(1, hy)) * R2D * 1.2);
+  const far = Math.min(80, Math.abs(globe.lat0) + h / 2);
+  const w = Math.min(360, 2 * Math.asin(Math.min(1, hx)) * R2D * 1.2 / Math.max(0.2, Math.cos(far * D2R)));
+  return { lon: globe.lon0, lat: globe.lat0, w, h };
+}
+// A small globe moves its arrows farther so they read as streaks, and keeps their trails longer.
+const reach = () => clamp(Math.pow(430 / globe.R, 0.75), 0.75, 2.4);
+const trailKeep = () => 0.92 + 0.032 * clamp((520 - globe.R) / 330, 0, 1);
 function makeLayer(data, mode, lvl, count) { return { field: new ParticleField(data, count), mode, level: lvl }; }
-let buildSeq = 0;
+let buildSeq = 0, wantMs = null;                       // the time on the clock, kept through level, range and run changes
+function setClock() {
+  const pf = primary();
+  if (!pf || !pf.cycleISO) { ft = 0; return; }
+  const c = Date.parse(pf.cycleISO), t0 = c + pf.fhours[0] * 3600e3, t1 = c + pf.fhours[pf.fhours.length - 1] * 3600e3;
+  const t = [wantMs, Date.now()].find((x) => x !== null && x >= t0 && x <= t1);   // where it was, else right now, else the first hour
+  ft = t === undefined ? 0 : fhourToFt(pf, (t - c) / 3600e3);
+}
 async function rebuildLayers() {
-  const seq = ++buildSeq;
+  if (primary()) wantMs = playheadMs();
+  const seq = ++buildSeq;                             // a newer tap wins; an older answer arriving late is dropped
   clearFx();
   const asks = compare ? [['surface', 'lower'], [upperLevel, 'upper']] : [[level, 'speed']];
   const slow = setTimeout(() => {
@@ -628,7 +752,7 @@ async function rebuildLayers() {
   let next = [], split = '';
   got.forEach(({ d, e }, i) => {
     const [lv, mode] = asks[i];
-    if (e) { bad.push({ level: lv, reason: e.message, miss: !!e.miss }); return; }
+    if (e) { bad.push({ level: lv, reason: e.message, miss: !!e.miss }); return; }   // miss = the server answered and has nothing saved
     if (d.notFetching) old.push({ level: lv, reason: d.notFetching.reason, cycleISO: d.cycleISO });
     next.push(makeLayer(d, mode, lv, layerCount()));
   });
@@ -637,20 +761,20 @@ async function rebuildLayers() {
     next = [next[0]];
   }
   layers = next;
+  setClock();
   gfsNotice(bad, old.filter(o => next.some(L => L.level === o.level)), split);
   capeTried = null;
-  const panel = document.getElementById('readout');
-  if (!layers.length) panel.hidden = true;
+  const panel = document.getElementById('readout');   // an open read-out re-reads its point from the new field
+  if (!layers.length) closeRead();
   else if (!panel.hidden && lastClickLon !== null) readGeo({ lon: lastClickLon, lat: lastClickLat });
   if (!layers.length) { isoSegs = null; isoCenters = null; document.getElementById('tlTime').textContent = '—'; }
   document.getElementById('tlHead').hidden = !layers.length;
   baseDirty = true; isoDirty = true;
-  if (!primary() || ft > primary().nFrames - 1) ft = 0;
-  glOvFrame = -1; canvasOvFrame = -1;
-  isoSig = null;
-  gpuWindFrame = -1;
-  highlightMode = null;
-  updateWindRegion();
+  fieldNo++; canvasOvFrame = -1;                      // new field → rebuild the scalar-overlay raster (GL + canvas)
+  isoSig = null;                                      // new field (maybe a new level) → recompute contours against it
+  gpuWindFrame = -1;                                  // and re-upload the GPU wind textures
+  highlightMode = null;                               // a fresh field clears any isolated flow
+  updateWindRegion();                                 // apply the current zoom's spawn region to new layers
   markActiveLevel(); updateLegend(); renderTicks();
 }
 const primary = () => layers[0] && layers[0].field;
@@ -659,77 +783,98 @@ function warmup() {
   rgFadeFx(fxCtx, W, H);
   for (const L of layers) L.field.drawTrails(fxCtx, globe, L.mode);
 }
+/* ---- animation loop ---- */
+let baseAt = 0;
 function loop(ts) {
+  const dt = ts && lastTs ? Math.min(100, Math.max(1, ts - lastTs)) : 16.7;   // real milliseconds since the last draw
+  const beat = dt / 16.667;                                // in sixtieths of a second: everything below moves by this much
   if (ts) { if (lastTs) frameAvg += ((ts - lastTs) - frameAvg) * 0.1; lastTs = ts; }
-  if (++qTick >= 45) { qTick = 0; adaptQuality(); }
+  if (++qTick >= 45) { qTick = 0; adaptQuality(); deviceLine(); }   // re-tune particle budget a couple times a second
   glide(ts);
   const pf = primary();
-  if (playing && !scrubbing && pf) { ft += BASE_FT * LOOP_MUL[loopIdx]; if (ft > pf.nFrames - 1) ft = 0; }
-  if (!glMode && SCALAR[overlay] && pf && pf.nFrames) {
-    const f0 = Math.floor(ft) % pf.nFrames;
-    if (f0 !== canvasOvFrame) { canvasOvFrame = f0; baseDirty = true; }
+  if (playing && !scrubbing && pf) { ft += BASE_FT * LOOP_MUL[loopIdx] * beat; if (ft > pf.nFrames - 1) ft = 0; }   // last hour, then back to the first
+  if (!glMode && pf && pf.nFrames) {                        // Flow: repaint the globe when the color map or the sun has moved enough to see
+    const { f0, t } = hoursAround(pf), k = (SCALAR[overlay] ? f0 + quarter(t) : 0) + ':' + Math.floor(playheadMs() / 600e3);
+    if (k !== canvasOvFrame && performance.now() - baseAt > 120) { canvasOvFrame = k; baseDirty = true; }
   }
-  syncPictures();
-  if (moving && performance.now() - movedAt > 160) { moving = false; baseDirty = true; }
-  if (glMode) {
-    if (glGlobe) { updateGLOverlay(); glGlobe.render(); }
-  } else if (baseDirty) { drawBase(); baseDirty = false; }
-  drawOverlays();
+  syncPictures();                                          // radar / vapor / clouds at the playhead, both pages
+  if (moving && performance.now() - movedAt > 160) { moving = false; isoDirty = true; if (flowPic) baseDirty = true; }   // at rest: redraw sharp
+  if (glMode) {                                            // WebGL sphere: redraw every frame (day/night live)
+    if (glGlobe) { glGlobe.time = playheadMs(); updateGLOverlay(); glGlobe.render(); }
+  } else if (baseDirty) { drawBase(); baseDirty = false; baseAt = performance.now(); }   // canvas sphere: redraw on change
+  drawOverlays();                                           // isobars + H/L + city/landmark markers (both pages), redraw only on change
+  // GPU wind takes over the particle draw when it's on and we're single-layer; the shader
+  // engine advects on its own #gpu canvas. Otherwise the CPU ParticleField path runs.
   const pf2 = primary();
   const gpuActive = useGPU && gpuParticles && !compare && pf2 && pf2.frames && pf2.nFrames;
   if (gpuActive) {
-    if (gpuWasActive === false) clearFx();
+    if (gpuWasActive === false) clearFx();                  // wipe any leftover CPU trails on the handoff
     const f0 = Math.floor(ft) % pf2.nFrames, f1 = Math.min(f0 + 1, pf2.nFrames - 1);
     if (f0 !== gpuWindFrame && pf2.frames[f0] && pf2.frames[f1]) {
       gpuParticles.setWind(pf2.header, pf2.frames[f0], pf2.frames[f1]); gpuWindFrame = f0;
     }
-    gpuParticles.speedMul = WIND_MUL[windIdx];
-    gpuParticles.update(globe, ft);
+    gpuParticles.speedMul = WIND_MUL[windIdx] * reach();
+    gpuParticles.update(globe, ft, beat);
   } else {
-    if (gpuWasActive && gpuParticles) gpuParticles.clear();
+    if (gpuWasActive && gpuParticles) gpuParticles.clear();  // leaving GPU mode → blank its canvas
     if (layers.length) {
-      rgFadeFx(fxCtx, W, H);
+      rgFadeFx(fxCtx, W, H, beat, trailKeep());             // one fade, then all layers
       const dimOther = compare && highlightMode, boost = overlay !== 'none';
       for (const L of layers) {
-        L.field.speed = WIND_MUL[windIdx];
-        L.field.step(ft);
-        fxCtx.globalAlpha = (dimOther && L.mode !== highlightMode) ? 0.10 : 1;
-        L.field.drawTrails(fxCtx, globe, L.mode, boost);
+        L.field.speed = WIND_MUL[windIdx];                  // particle motion tracks the WIND control (not the loop)
+        L.field.step(ft, beat);
+        fxCtx.globalAlpha = (dimOther && L.mode !== highlightMode) ? 0.10 : 1;  // isolate the clicked flow
+        L.field.drawTrails(fxCtx, globe, L.mode, boost);    // pop the arrows when an overlay is on
       }
       fxCtx.globalAlpha = 1;
     }
   }
   gpuWasActive = gpuActive;
   updateTime();
+  freshenRead();
   requestAnimationFrame(loop);
 }
+// Adaptive quality: if the rolling frame time says we're below ~33 fps, shed particles (down
+// to a floor); if we're comfortably above ~55 fps and not already full, add some back. Only
+// touches the CPU particle path (the GPU engine advects its own fixed set). Cheap: setCount
+// grows/shrinks the array in place. The static low-power floor sets where we START.
+let slowFor = 0;
 function adaptQuality() {
   if (!layers.length) return;
   let nq = qScale;
+  slowFor = frameAvg > 40 && qScale <= 0.3 ? slowFor + 1 : 0;
+  if (slowFor >= 5 && MAXDPR > 1) {                          // fewest arrows and still slow: draw fewer pixels
+    MAXDPR = 1; window.rgGlDpr = window.rgMaxDpr = 1; slowFor = 0;
+    sizeCanvases(); clearFx(); baseDirty = true; isoDirty = true;
+    return;
+  }
   if (frameAvg > 30 && qScale > 0.3) nq = Math.max(0.3, qScale - 0.12);
   else if (frameAvg < 18 && qScale < 1) nq = Math.min(1, qScale + 0.08);
   if (nq === qScale) return;
   qScale = nq;
   for (const L of layers) L.field.setCount(layerCount());
 }
+/* ---- base globe: lit sphere (day/night + halo, GL-parity), graticule, land, lines ---- */
 function drawBase() {
   baseCtx.clearRect(0, 0, W, H);
   const { cx, cy, R } = globe;
-  drawHalo();
+  drawHalo();                                   // blue atmosphere ring behind the disc
   const g = baseCtx.createRadialGradient(cx - R * 0.3, cy - R * 0.3, R * 0.2, cx, cy, R);
-  g.addColorStop(0, '#123243'); g.addColorStop(1, '#08131c');
+  g.addColorStop(0, '#123243'); g.addColorStop(1, '#08131c');   // lit ocean (brighter, GL-parity)
   baseCtx.beginPath(); baseCtx.arc(cx, cy, R, 0, 2 * Math.PI); baseCtx.fillStyle = g; baseCtx.fill();
   Earth.draw(baseCtx, globe);
   drawGraticule();
-  if (SCALAR[overlay]) drawScalarOverlay();
-  if (flowPic) { drawDayNight(); drawPictures(); }
+  if (SCALAR[overlay]) drawScalarOverlay();     // real temp/CAPE/wind color over land+ocean (borders draw on top)
+  if (flowPic) { drawDayNight(); drawPictures(); }   // shading goes under pictures, so night doesn't change what they show
   drawBorders();
   if (showStates) drawStateBorders();
   if (showRivers) drawRivers();
-  if (!flowPic) drawDayNight();
+  if (!flowPic) drawDayNight();                 // real terminator shading over land+ocean
   baseCtx.beginPath(); baseCtx.arc(cx, cy, R, 0, 2 * Math.PI);
   baseCtx.strokeStyle = 'rgba(120,150,170,0.35)'; baseCtx.lineWidth = 1; baseCtx.stroke();
 }
+// Subsolar point (where the sun is overhead) — declination from day-of-year, longitude from
+// UTC. Same model as GLGlobe.sunDir, expressed as lon/lat so the canvas can project it.
 function subsolar(date = new Date()) {
   const start = Date.UTC(date.getUTCFullYear(), 0, 0);
   const day = (date - start) / 86400000;
@@ -738,30 +883,36 @@ function subsolar(date = new Date()) {
   let lon = 15 * (12 - utcH); lon = ((lon + 180) % 360 + 360) % 360 - 180;
   return { lon, lat: dec };
 }
+// Blue atmosphere halo just outside the globe disc (GL has this in-shader).
 function drawHalo() {
   const { cx, cy, R } = globe;
   const g = baseCtx.createRadialGradient(cx, cy, R * 0.95, cx, cy, R * 1.15);
   g.addColorStop(0, 'rgba(70,140,210,0)'); g.addColorStop(0.55, 'rgba(74,146,214,0.30)'); g.addColorStop(1, 'rgba(74,146,214,0)');
   baseCtx.fillStyle = g; baseCtx.beginPath(); baseCtx.arc(cx, cy, R * 1.15, 0, 2 * Math.PI); baseCtx.fill();
 }
+// Day/night lighting via a soft-light radial gradient centered on the sun's screen position:
+// white lightens the daylit hemisphere, navy darkens the night side — a smooth terminator
+// without a per-pixel pass. Handles the sun being behind the globe (mostly-night disc).
 function drawDayNight() {
-  const { cx, cy, R } = globe, ss = subsolar();
+  const { cx, cy, R } = globe, ss = subsolar(new Date(playheadMs()));
   const sp = globe.project(ss.lon, ss.lat);
   const l = (ss.lon - globe.lon0) * D2R, p = ss.lat * D2R, p0 = globe.lat0 * D2R;
-  const cosc = Math.sin(p0) * Math.sin(p) + Math.cos(p0) * Math.cos(p) * Math.cos(l);
+  const cosc = Math.sin(p0) * Math.sin(p) + Math.cos(p0) * Math.cos(p) * Math.cos(l);   // sun on front if >=0
   let dx = sp.x - cx, dy = sp.y - cy, dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
-  const cxs = cosc >= 0 ? sp.x : cx + dx * R * 1.7, cys = cosc >= 0 ? sp.y : cy + dy * R * 1.7;
+  const cxs = cosc >= 0 ? sp.x : cx + dx * R * 1.7, cys = cosc >= 0 ? sp.y : cy + dy * R * 1.7;  // push center past limb when sun is behind
   baseCtx.save();
   baseCtx.beginPath(); baseCtx.arc(cx, cy, R, 0, 2 * Math.PI); baseCtx.clip();
   baseCtx.globalCompositeOperation = 'soft-light';
   const g = baseCtx.createRadialGradient(cxs, cys, R * 0.08, cxs, cys, R * (cosc >= 0 ? 2.2 : 2.7));
-  g.addColorStop(0, 'rgba(255,248,228,0.85)');
+  g.addColorStop(0, 'rgba(255,248,228,0.85)');    // day: warm lighten
   g.addColorStop(0.40, 'rgba(200,205,205,0.22)');
-  g.addColorStop(0.60, 'rgba(14,20,36,0.48)');
+  g.addColorStop(0.60, 'rgba(14,20,36,0.48)');    // terminator → night: darken
   g.addColorStop(1, 'rgba(0,2,10,0.90)');
   baseCtx.fillStyle = g; baseCtx.fillRect(cx - R, cy - R, 2 * R, 2 * R);
   baseCtx.restore();
 }
+// Country borders on the canvas globe (parity with the GL page). Breaks the path at the
+// horizon (back-of-globe points) and at the dateline so no lines streak across.
 function drawBorders() {
   if (!borders.length) return;
   baseCtx.strokeStyle = 'rgba(155,185,205,0.42)'; baseCtx.lineWidth = 1;
@@ -776,6 +927,8 @@ function drawBorders() {
     baseCtx.stroke();
   }
 }
+// State/province borders — fainter than country lines so the hierarchy reads (country >
+// state). Same horizon/dateline breaking as drawBorders.
 function drawStateBorders() {
   if (!stateBorders.length) return;
   baseCtx.strokeStyle = 'rgba(150,175,195,0.30)'; baseCtx.lineWidth = 0.7;
@@ -832,9 +985,16 @@ function polyline(coords) {
   }
   baseCtx.stroke();
 }
+// Real scalar overlay on the CANVAS globe (Flow) — the parity match for the GL sphere. Rather
+// than fill faceted grid cells (which read blocky), it reprojects the SMOOTH baked equirect
+// raster onto the sphere per-pixel (inverse-project each buffer pixel → bilinear-sample the
+// raster), into a capped offscreen buffer, then draws it up with image smoothing — so temp/CAPE
+// look continuous like GlobeGL. Master opacity 0.62 mirrors the GL mix; the ramp's own alpha
+// (baked into the raster) modulates on top so CAPE/wind fade while temp stays a full map. Only
+// runs on baseDirty (frame/rotate/zoom); the buffer resolution relaxes on low-power boxes.
 function drawScalarOverlay() {
   const pf = primary(); if (!pf || !pf.nFrames) return;
-  const img = ensureRaster(Math.floor(ft) % pf.nFrames); if (!img) return;
+  const img = ensureRaster(pf); if (!img) return;
   const { cx, cy, R } = globe, R2 = R * 2;
   const S = Math.max(64, Math.round(Math.min(R2, 360) * (qScale >= 1 ? 1 : 0.6)));
   if (!_ovProj) _ovProj = document.createElement('canvas');
@@ -844,7 +1004,7 @@ function drawScalarOverlay() {
   for (let by = 0; by < S; by++) {
     for (let bx = 0; bx < S; bx++) {
       const sx = cx - R + (bx + 0.5) / S * R2, sy = cy - R + (by + 0.5) / S * R2;
-      const geo = globe.invert(sx, sy); if (!geo) continue;
+      const geo = globe.invert(sx, sy); if (!geo) continue;        // off the disc → transparent
       let fu = ((geo.lon + 180) / 360) * rw - 0.5, fv = ((90 - geo.lat) / 180) * rh - 0.5;
       let u0 = Math.floor(fu), v0 = Math.floor(fv); const tu = fu - u0, tv = fv - v0;
       u0 = ((u0 % rw) + rw) % rw; const u1 = (u0 + 1) % rw;
@@ -852,12 +1012,12 @@ function drawScalarOverlay() {
       const o00 = (v0 * rw + u0) * 4, o10 = (v0 * rw + u1) * 4, o01 = (v1 * rw + u0) * 4, o11 = (v1 * rw + u1) * 4;
       const lp = (a, b, c, d) => (a * (1 - tu) + b * tu) * (1 - tv) + (c * (1 - tu) + d * tu) * tv;
       const a = lp(rd[o00 + 3], rd[o10 + 3], rd[o01 + 3], rd[o11 + 3]);
-      if (a <= 2) continue;
+      if (a <= 2) continue;                                        // transparent (calm/stable) → earth shows
       const o = (by * S + bx) * 4;
       od[o]     = lp(rd[o00],     rd[o10],     rd[o01],     rd[o11]);
       od[o + 1] = lp(rd[o00 + 1], rd[o10 + 1], rd[o01 + 1], rd[o11 + 1]);
       od[o + 2] = lp(rd[o00 + 2], rd[o10 + 2], rd[o01 + 2], rd[o11 + 2]);
-      od[o + 3] = Math.round(0.62 * a);
+      od[o + 3] = Math.round(0.62 * a);                            // master overlay opacity × ramp alpha
     }
   }
   octx.putImageData(out, 0, 0);
@@ -867,19 +1027,22 @@ function drawScalarOverlay() {
   baseCtx.drawImage(_ovProj, cx - R, cy - R, R2, R2);
   baseCtx.restore();
 }
+/* ---- controls ---- */
 function buildLevelButtons() {
   const row = document.getElementById('levels');
-  [['surface', 'Surface'], ['850hPa', '850'], ['500hPa', '500'], ['250hPa', '250']].forEach(([v, label]) => {
+  [['surface', 'Surface', 'ground'], ['850hPa', '850', '5,000 ft'], ['500hPa', '500', '18,000 ft'], ['250hPa', '250', '34,000 ft']].forEach(([v, label, ft]) => {
     const b = document.createElement('button');
-    b.className = 'lvl'; b.dataset.level = v; b.textContent = label;
+    b.className = 'lvl'; b.dataset.level = v;
+    b.innerHTML = `<span class="lvl-n">${label}</span><span class="lvl-ft">${ft}</span>`;
+    b.title = v === 'surface' ? 'Wind at 33 feet above the ground' : `${label} millibars, usually around ${ft} above sea level`;
     b.onclick = () => onLevelClick(v);
     row.appendChild(b);
   });
 }
 function onLevelClick(v) {
   if (compare) {
-    if (v === 'surface') { compare = false; level = 'surface'; syncCompareBtn(); }
-    else upperLevel = v;
+    if (v === 'surface') { compare = false; level = 'surface'; syncCompareBtn(); }  // surface exits compare
+    else upperLevel = v;                                                            // else pick upper
   } else {
     level = v;
   }
@@ -889,7 +1052,7 @@ function markActiveLevel() {
   const active = compare ? upperLevel : level;
   document.querySelectorAll('.lvl').forEach(b => {
     b.classList.toggle('on', b.dataset.level === active);
-    b.classList.toggle('lower', compare && b.dataset.level === 'surface');
+    b.classList.toggle('lower', compare && b.dataset.level === 'surface');   // mark the fixed lower
   });
 }
 function toggleCompare() {
@@ -903,7 +1066,12 @@ function syncCompareBtn() {
   document.getElementById('compareBtn').textContent = compare ? (slim ? '⇅ sfc/' + shortLvl(upperLevel) : '⇅ Compare: sfc vs ' + shortLvl(upperLevel)) : slim ? '⇅ Compare' : '⇅ Compare: off';
 }
 const shortLvl = (l) => l === 'surface' ? 'sfc' : l.replace('hPa', '');
+// UI shows pressure levels in MB (millibars — what US weather charts use); the level KEYS stay
+// 'hPa' because they're API params (mb ≡ hPa numerically). Surface station pressure in the
+// click-readout stays inHg (the US "what's it at my house" number).
 const lvlLabel = (l) => l === 'surface' ? 'Surface' : l.replace('hPa', ' mb');
+// One cohesive Layers popout instead of a cluttered cycle button: a mutually-exclusive base
+// map + line and place toggles. Everything in it works on both pages.
 function buildLayersMenu() {
   const btn = document.getElementById('layersBtn'); if (!btn) return;
   const pop = document.createElement('div'); pop.className = 'panel layers-pop'; pop.id = 'layersPop'; pop.hidden = true;
@@ -919,6 +1087,7 @@ function buildLayersMenu() {
     `<label class="lp-opt"><input type="checkbox" id="lmkChk" checked><span>Landmarks</span></label>` +
     (gpuAvail ? `<div class="lp-h">Wind</div>` +
       `<label class="lp-opt"><input type="checkbox" id="gpuChk"><span>GPU wind (HD)</span><span class="lp-tag">beta</span></label>` : '');
+  pop.insertAdjacentHTML('beforeend', '<div class="lp-h">This copy</div><label class="lp-opt"><input type="checkbox" id="touchChk"><span>Show touches</span></label><div class="lp-dev" id="devLine"></div>');
   document.getElementById('stage').appendChild(pop);
   btn.onclick = (e) => { e.stopPropagation(); pop.hidden = !pop.hidden; };
   pop.addEventListener('click', (e) => e.stopPropagation());
@@ -929,8 +1098,15 @@ function buildLayersMenu() {
   document.getElementById('riverChk').onchange = (e) => { showRivers = e.target.checked; if (glGlobe) glGlobe.riversOn = showRivers; baseDirty = true; };
   document.getElementById('cityChk').onchange = (e) => { showCities = e.target.checked; isoDirty = true; };
   document.getElementById('lmkChk').onchange = (e) => { showLandmarks = e.target.checked; isoDirty = true; };
+  document.getElementById('touchChk').onchange = (e) => { showTouches = e.target.checked; };
   const gc = document.getElementById('gpuChk'); if (gc) gc.onchange = (e) => setGPU(e.target.checked);
   updateLayersBtn();
+}
+function deviceLine() {
+  const el = document.getElementById('devLine'), pop = document.getElementById('layersPop');
+  if (!el || pop.hidden) return;
+  const arrows = layers.reduce((n, L) => n + L.field.count, 0), dpr = Math.min(window.devicePixelRatio || 1, MAXDPR);
+  el.textContent = `${RG_API.copy} · ${glMode ? 'GL' : 'Flow'} · ${Math.round(1000 / frameAvg)} a second · ${W}×${H} at ${dpr.toFixed(1)} · ${useGPU ? 'GPU' : arrows + ' arrows'}`;
 }
 function setOverlay(v) {
   overlay = v;
@@ -938,7 +1114,7 @@ function setOverlay(v) {
   if (PIC_SAY[v]) openPictures(v);
   flowTag = '';
   capeTried = null;
-  glOvFrame = -1; canvasOvFrame = -1;
+  canvasOvFrame = -1;                              // force a scalar-raster rebuild for the new base map (or clear it)
   updateLayersBtn(); baseDirty = true; updateLegend();
 }
 function setIsobars(on) {
@@ -946,6 +1122,8 @@ function setIsobars(on) {
   if (!on && isoCtx) { isoCtx.clearRect(0, 0, W, H); isoSegs = null; }
   updateLayersBtn();
 }
+// GPU wind: hand the particle draw to the shader engine (single-layer only). Clear both the
+// CPU fx trails and the GPU trail so the switch is clean either way.
 function setGPU(on) {
   useGPU = on && gpuAvail;
   gpuWindFrame = -1;
@@ -976,11 +1154,11 @@ function cycleWind() {
 function cycleExpand() {
   rangeHours = EXPAND[(EXPAND.indexOf(rangeHours) + 1) % EXPAND.length];
   document.getElementById('expandBtn').textContent = rangeHours + 'h';
-  ft = 0;
-  for (const k in profileFields) delete profileFields[k];
-  capeField = null; capeTried = null;
+  for (const k in profileFields) delete profileFields[k];   // fhours changed → reload profile levels
+  capeField = null; capeTried = null;                       // and the lazy CAPE surface field
   rebuildLayers();
 }
+/* ---- forecast timeline: hourly ticks, draggable playhead, CST/PST valid time ---- */
 const ftToFhour = (f, t) => { const fh = f.fhours, i = Math.floor(t); return i >= fh.length - 1 ? fh[fh.length - 1] : fh[i] + (t - i) * (fh[i + 1] - fh[i]); };
 function fhourToFt(f, fhour) {
   const fh = f.fhours;
@@ -1002,7 +1180,7 @@ function renderTicks() {
     const x = ((h - h0) / span) * 100;
     const d = new Date(base + h * 3600e3);
     const localH = Number(inCT(d, { hour: '2-digit', hour12: false }).replace(/\D/g, ''));
-    const isDay = localH === 0;
+    const isDay = localH === 0;                                  // local (CST) midnight
     const isMajor = (h - h0) % labelStep === 0 || isDay;
     html += `<div class="tl-tick ${isMajor ? 'major' : 'minor'}${isDay ? ' day' : ''}" style="left:${x}%"></div>`;
     if (isMajor) {
@@ -1042,6 +1220,8 @@ function updateTime() {
     el.textContent = 'T+' + Math.round((ft / f.nFrames) * 24) + 'h';
   }
 }
+// A gradient bar + end labels for a scalar overlay (mirrors the ramp in ramps.js). Inline
+// styles only, so no CSS dependency — the legend box is shared with the calm/jet + compare keys.
 function rampLegend(grad, lo, hi) {
   return `<span style="font-size:11px;opacity:.85">${lo}</span>` +
     `<span style="display:inline-block;width:118px;height:9px;border-radius:5px;margin:0 7px;vertical-align:middle;` +
@@ -1061,7 +1241,7 @@ function updateLegend() {
   if (!compare && overlay === 'wind') { el.innerHTML = rampLegend(RAMP_CSS.wind, '0', '150 mph'); return; }
   const dim = (s) => ` <span style="font-size:11px;opacity:.7">${s}</span>`;
   if (overlay === 'radar') {
-    const rg = pics.radar && pics.radar.slots.region, ready = rg && !rg.marks;
+    const rg = pics.radar && pics.radar.slots.region, ready = rg && !rg.marks;      // NOAA's ready-made picture: its own colors, no shading
     el.innerHTML = rampLegend(ready ? RAMP_CSS.noaa : RAMP_CSS.radar, '10', '75 dBZ') + (ready ? '' : dim("shaded = US radar can't see"));
     return;
   }
@@ -1075,15 +1255,22 @@ function updateLegend() {
     el.innerHTML = `<span class="dot calm"></span>calm<span class="dot mid"></span><span class="dot jet"></span>jet`;
   }
 }
+// Clears the CPU trail canvas AND, when the GPU engine is live, its trail texture — so a
+// rotate/zoom/scrub doesn't smear old particle positions across the new projection.
 function clearFx() { fxCtx.clearRect(0, 0, W, H); if (useGPU && gpuParticles) gpuParticles.clear(); }
-let spin = null, spinAt = 0;
+/* ---- drag-to-rotate + click-to-read ---- */
+// One finger (or the mouse) holds the place it grabbed: that spot stays under it. Two fingers
+// zoom around the spot between them. A flick keeps going a moment. A tap reads, a double tap
+// zooms in there, and the wheel zooms around the cursor.
+let spin = null, spinAt = 0;                              // a flick, in degrees per millisecond
 function turned() { syncGL(); viewMoved(); updateWindRegion(); clearFx(); baseDirty = true; isoDirty = true; }
+// Turn the globe so the place g is under the screen point p (as near as the globe allows).
 function holdPlace(g, p) {
   for (let i = 0; i < 2; i++) {
     const c = globe.invert(p.x, p.y);
     if (!c) return false;
     let dLon = g.lon - c.lon; if (dLon > 180) dLon -= 360; else if (dLon < -180) dLon += 360;
-    if (i === 0) globe.rotate(0, clamp(g.lat - c.lat, -12, 12));
+    if (i === 0) globe.rotate(0, clamp(g.lat - c.lat, -12, 12));      // latitude first; longitude is exact after it
     else globe.rotate(clamp(dLon, -25, 25), 0);
   }
   return true;
@@ -1094,7 +1281,31 @@ function glide(ts) {
   globe.rotate(spin.x * dt, spin.y * dt);
   const k = Math.exp(-dt / 150); spin.x *= k; spin.y *= k;
   turned();
-  if (Math.hypot(spin.x, spin.y) * globe.R * D2R < 0.012) spin = null;
+  if (Math.hypot(spin.x, spin.y) * globe.R * D2R < 0.012) spin = null;   // under about a pixel every 80 ms: done
+}
+// Every touch belongs to what it landed on, for as long as it lasts: the map, or a menu. A touch that
+// starts on a menu never moves the map, and Safari doesn't get to drag the whole page with it either.
+const owners = new Map();                                 // finger -> 'map' | 'menu'
+let showTouches = false;
+const MENUS = '.layers-pop, .readout, .zoomctl, .topbar, .timebar, .controls, #notices', SCROLLS = '.layers-pop, .readout, .controls, #notices';
+function wireTouches() {
+  const dots = new Map();
+  const dot = (e, gone) => {
+    let d = dots.get(e.pointerId);
+    if (gone || !showTouches) { if (d) { d.remove(); dots.delete(e.pointerId); } return; }
+    if (!d) { d = document.createElement('div'); document.body.appendChild(d); dots.set(e.pointerId, d); }
+    const who = owners.get(e.pointerId) || 'map';
+    d.className = 'touch-dot ' + who; d.textContent = who;
+    d.style.transform = `translate(${e.clientX}px, ${e.clientY}px)`;
+  };
+  document.addEventListener('pointerdown', (e) => { owners.set(e.pointerId, e.target.closest && e.target.closest(MENUS) ? 'menu' : 'map'); dot(e); }, true);
+  document.addEventListener('pointermove', (e) => { if (owners.has(e.pointerId)) dot(e); }, true);
+  for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, (e) => { dot(e, true); setTimeout(() => owners.delete(e.pointerId), 0); }, true);
+  // Only a menu that really has more to scroll may scroll, and only itself.
+  document.addEventListener('touchmove', (e) => {
+    const s = e.target.closest && e.target.closest(SCROLLS);
+    if (!s || (s.scrollHeight <= s.clientHeight + 1 && s.scrollWidth <= s.clientWidth + 1)) { if (e.cancelable) e.preventDefault(); }
+  }, { passive: false });
 }
 function wirePointer() {
   const live = new Map(), calm = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -1105,7 +1316,10 @@ function wirePointer() {
   fxCanvas.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     spin = null;
-    try { fxCanvas.setPointerCapture(e.pointerId); } catch (_) {  }
+    const pop = document.getElementById('layersPop');
+    if (pop && !pop.hidden) { pop.hidden = true; owners.set(e.pointerId, 'menu'); return; }   // a touch that closes the menu does only that
+    if (owners.get(e.pointerId) === 'menu') return;
+    try { fxCanvas.setPointerCapture(e.pointerId); } catch (_) { /* a made-up pointer, in tests */ }
     live.set(e.pointerId, at(e));
     if (live.size === 1) { far = false; take(at(e)); }
     else if (live.size === 2) { const t = two(); far = true; pinch = { d: t.d, z: zoom, g: globe.invert(t.m.x, t.m.y) }; }
@@ -1123,7 +1337,7 @@ function wirePointer() {
     if (!far && Math.hypot(p.x - start.x, p.y - start.y) < (e.pointerType === 'mouse' ? 3 : 8)) return;
     far = true;
     const prev = lastMove;
-    if (!(grab && holdPlace(grab, p))) {
+    if (!(grab && holdPlace(grab, p))) {                  // off the edge of the globe: just roll it
       globe.rotate(-(p.x - prev.p.x) / globe.R * R2D, (p.y - prev.p.y) / globe.R * R2D);
       grab = null;
     }
@@ -1137,12 +1351,12 @@ function wirePointer() {
   const letGo = (e, real) => {
     if (!live.delete(e.pointerId)) return;
     pinch = null;
-    if (live.size === 1) { take([...live.values()][0]); far = true; return; }
+    if (live.size === 1) { take([...live.values()][0]); far = true; return; }       // one finger left: it carries on dragging
     if (live.size) return;
     const p = at(e);
     if (far) {
       if (real && speed && !calm && performance.now() - lastMove.t < 80 && Math.hypot(speed.x, speed.y) * globe.R * D2R > 0.15) {
-        const px = Math.hypot(speed.x, speed.y) * globe.R * D2R, cap = Math.min(1, 0.9 / px);
+        const px = Math.hypot(speed.x, speed.y) * globe.R * D2R, cap = Math.min(1, 0.9 / px);   // at most 0.9 px a millisecond, so it never runs away
         spin = { x: speed.x * cap, y: speed.y * cap }; spinAt = lastTs || performance.now();
       }
       return;
@@ -1150,7 +1364,7 @@ function wirePointer() {
     if (!real) return;
     clearTimeout(tapTimer);
     const now = performance.now();
-    if (now - tapAt < 320 && tapP && Math.hypot(p.x - tapP.x, p.y - tapP.y) < 34) {
+    if (now - tapAt < 320 && tapP && Math.hypot(p.x - tapP.x, p.y - tapP.y) < 34) {  // double tap
       tapAt = 0;
       const g = globe.invert(p.x, p.y);
       setZoom(zoom * 1.8); if (g) holdPlace(g, p); turned();
@@ -1158,7 +1372,7 @@ function wirePointer() {
     }
     tapAt = now; tapP = p;
     if (e.pointerType === 'mouse') readAt(p.x, p.y);
-    else tapTimer = setTimeout(() => readAt(p.x, p.y), 330);
+    else tapTimer = setTimeout(() => readAt(p.x, p.y), 330);                          // wait out a second tap
   };
   fxCanvas.addEventListener('pointerup', (e) => letGo(e, true));
   fxCanvas.addEventListener('pointercancel', (e) => letGo(e, false));
@@ -1170,12 +1384,13 @@ function wirePointer() {
     turned();
   }, { passive: false });
 }
-const windFrom = (u, v) => (270 - Math.atan2(v, u) * R2D + 360) % 360;
+const windFrom = (u, v) => (270 - Math.atan2(v, u) * R2D + 360) % 360;   // meteorological "from" dir
 const cToF = (c) => c * 9 / 5 + 32;
 const msToMph = (ms) => ms * 2.2369363;
 const hpaToInHg = (h) => h * 0.02952998;
 const kmToMi = (km) => km * 0.6213712;
 const fmtTemp = (t) => (t === undefined ? '' : `<b>${cToF(t).toFixed(0)} °F</b>`);
+// Great-circle distance (km) + 8-point bearing from a point to a city.
 function haversine(la1, lo1, la2, lo2) {
   const D = Math.PI / 180, r = 6371;
   const dLa = (la2 - la1) * D, dLo = (lo2 - lo1) * D;
@@ -1202,50 +1417,91 @@ function cityLine(lon, lat) {
 }
 function readAt(px, py) {
   const geo = globe.invert(px, py);
-  if (!geo || !layers.length) { document.getElementById('readout').hidden = true; return; }
+  if (!geo || !layers.length) return closeRead();
   readGeo(geo);
 }
+// The read-out: a thin bar with the numbers that matter (tap it for the rest, tap again to shrink),
+// and an X. A phone starts with the bar so the globe stays in view; whatever was picked last is kept.
+let roSmall = window.matchMedia && matchMedia('(max-width: 640px), (max-height: 520px)').matches, roFt = -1, roAt = 0;
+try { const k = localStorage.getItem('rgmeteo-read'); if (k) roSmall = k === 'small'; } catch (_) { /* private window: just forgets */ }
+function shrinkRead(small) {
+  roSmall = small;
+  try { localStorage.setItem('rgmeteo-read', small ? 'small' : 'full'); } catch (_) { /* same */ }
+  if (lastClickLon !== null) readGeo({ lon: lastClickLon, lat: lastClickLat });
+}
+function closeRead() {
+  document.getElementById('readout').hidden = true;
+  document.getElementById('stage').classList.remove('reading');
+  lastClickLon = lastClickLat = null; isoDirty = true;
+}
+// While the clock moves, the numbers move with it.
+function freshenRead() {
+  if (lastClickLon === null || !layers.length || Math.abs(ft - roFt) < 0.04 || performance.now() - roAt < 350) return;
+  readGeo({ lon: lastClickLon, lat: lastClickLat });
+}
+const mphFrom = (w) => `${msToMph(Math.hypot(w.u, w.v)).toFixed(0)} mph ${compass(windFrom(w.u, w.v))}`;
 function readGeo(geo) {
-  const panel = document.getElementById('readout');
-  const loc = `${fmtLat(geo.lat)}, ${fmtLon(geo.lon)}`;
-  panel.hidden = false;
+  const panel = document.getElementById('readout'), was = panel.scrollTop;
+  const loc = `${fmtLat(geo.lat)}, ${fmtLon(geo.lon)}`, near = nearestCity(geo.lon, geo.lat);
+  let sum, body;
   if (layers.length === 2) {
     const lo = layers[0].field.sample(geo.lon, geo.lat, ft);
     const up = layers[1].field.sample(geo.lon, geo.lat, ft);
-    const su = up.u - lo.u, sv = up.v - lo.v;
+    const su = up.u - lo.u, sv = up.v - lo.v;               // shear vector = upper − surface
     const sh = Math.hypot(su, sv);
-    panel.innerHTML =
+    sum = `<b>${mphFrom(lo)}</b> under <b>${mphFrom(up)}</b> <span class="dim">shear ${msToMph(sh).toFixed(0)}</span>`;
+    body =
       `<div class="ro-h">${loc} · surface vs ${lvlLabel(layers[1].level)}</div>` +
       cityLine(geo.lon, geo.lat) +
       row('surface', lo, 'rgba(120,190,255,.95)', 'lower') +
       row(lvlLabel(layers[1].level), up, 'rgba(255,200,110,.98)', 'upper') +
       `<div class="ro-row shear"><span>shear</span><b>${msToMph(sh).toFixed(0)} mph</b> <span class="dim">${compass(windFrom(su, sv))} · Δ(upper−sfc)</span></div>` +
-      `<div class="ro-hint">tap a row to highlight that flow on the globe</div>` +
-      `<div id="vpSlot"></div>`;
-    applyHighlightClasses();
+      `<div class="ro-hint">tap a row to highlight that flow on the globe</div>`;
   } else {
     const w = layers[0].field.sample(geo.lon, geo.lat, ft);
     const spd = Math.hypot(w.u, w.v);
     const tend = mslpTendency3h(layers[0].field, geo.lon, geo.lat);
     const tendSpan = (tend !== null && Math.abs(tend) >= 0.3)
       ? ` <span class="dim" style="color:${tend > 0 ? 'rgba(150,200,255,.95)' : 'rgba(255,170,120,.98)'}">${tend > 0 ? '↑' : '↓'}${Math.abs(tend).toFixed(1)} mb/3h</span>` : '';
-    panel.innerHTML =
+    sum = `<b>${mphFrom(w)}</b>${w.t !== undefined ? ` <b>${cToF(w.t).toFixed(0)}°F</b>` : ''} <span class="dim">${near ? esc(near.name) : loc}</span>`;
+    body =
       `<div class="ro-h">${loc} · ${lvlLabel(layers[0].level)}</div>` +
       cityLine(geo.lon, geo.lat) +
       (w.t !== undefined ? `<div class="ro-row"><span>temp</span>${fmtTemp(w.t)}</div>` : '') +
       (w.rh !== undefined ? `<div class="ro-row"><span>humidity</span><b>${Math.round(w.rh)} %</b></div>` : '') +
       (w.mslp !== undefined ? `<div class="ro-row"><span>pressure</span><b>${hpaToInHg(w.mslp).toFixed(2)} inHg</b>${tendSpan}</div>` : '') +
-      `<div class="ro-row"><span>wind</span><b>${msToMph(spd).toFixed(0)} mph</b> <span class="dim">from ${compass(windFrom(w.u, w.v))}</span></div>` +
-      `<div id="vpSlot"></div>`;
+      `<div class="ro-row"><span>wind</span><b>${msToMph(spd).toFixed(0)} mph</b> <span class="dim"><span class="fr">from </span>${compass(windFrom(w.u, w.v))}</span></div>`;
   }
-  lastClickLon = geo.lon; lastClickLat = geo.lat;
-  ensureProfileFields().then(() => {
-    if (lastClickLon !== geo.lon || lastClickLat !== geo.lat) return;
-    const slot = document.getElementById('vpSlot');
-    if (slot) slot.innerHTML = profilePanel(geo.lon, geo.lat);
-  });
+  panel.classList.toggle('small', roSmall);
+  panel.innerHTML =
+    `<div class="ro-bar"><button class="ro-sum" aria-expanded="${!roSmall}" aria-label="${roSmall ? 'Show everything' : 'Shrink'}"><span class="ro-line">${sum}</span><span class="ro-chev">${roSmall ? '▴' : '▾'}</span></button>` +
+    `<button class="ro-x" aria-label="Close">✕</button></div>` +
+    (roSmall ? '' : `<div class="ro-body">${body}<div id="vpSlot"></div></div>`);
+  panel.hidden = false;
+  document.getElementById('stage').classList.add('reading');
+  applyHighlightClasses();
+  if (lastClickLon !== geo.lon || lastClickLat !== geo.lat) isoDirty = true;          // the ring moves to the new spot
+  lastClickLon = geo.lon; lastClickLat = geo.lat; roFt = ft; roAt = performance.now();
+  if (roSmall) return;                                    // the bar doesn't need the other three levels, so it doesn't load them
+  // Vertical profile (surface→250 hPa) at the point. Loads what's missing once, then fills the slot;
+  // the guard drops the answer if another point was picked meanwhile.
+  const fill = () => { const slot = document.getElementById('vpSlot'); if (slot) slot.innerHTML = profilePanel(geo.lon, geo.lat); };
+  if (ALL_LEVELS.every((lv) => profileFields[lv] && sameRun(profileFields[lv], primary()))) { fill(); panel.scrollTop = was; return; }
+  ensureProfileFields().then(() => { if (lastClickLon === geo.lon && lastClickLat === geo.lat) fill(); });
 }
-const profileWhy = {};
+// A ring where the point is.
+function drawPin() {
+  const q = globe.project(lastClickLon, lastClickLat);
+  if (!q.visible) return;
+  for (const [w, c] of [[4.5, 'rgba(4,10,16,.85)'], [2, 'rgba(255,255,255,.96)']]) {
+    isoCtx.beginPath(); isoCtx.arc(q.x, q.y, 8, 0, 2 * Math.PI);
+    isoCtx.lineWidth = w; isoCtx.strokeStyle = c; isoCtx.stroke();
+  }
+  isoCtx.beginPath(); isoCtx.arc(q.x, q.y, 2, 0, 2 * Math.PI); isoCtx.fillStyle = 'rgba(255,255,255,.96)'; isoCtx.fill();
+}
+// Loads whatever levels are missing or from another run. A level that doesn't come in keeps
+// its reason, and its row in the profile says so.
+const profileWhy = {};        // level -> why it isn't there
 async function ensureProfileFields() {
   await Promise.all(ALL_LEVELS.map(async (lv) => {
     const main = primary();
@@ -1260,27 +1516,38 @@ async function ensureProfileFields() {
     } catch (e) { profileWhy[lv] = { short: 'not fetching', long: e.message }; }
   }));
 }
-function windArrowSVG(fromDir, mph, color) {
-  const to = (fromDir + 180) % 360, len = Math.max(6, Math.min(22, 4 + mph * 0.5));
-  return `<svg class="vp-arrow" width="34" height="18" viewBox="-17 -9 34 18">` +
-    `<g transform="rotate(${to.toFixed(0)})" stroke="${color}" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round">` +
-    `<line x1="0" y1="${(len / 2).toFixed(1)}" x2="0" y2="${(-len / 2).toFixed(1)}"/>` +
-    `<path d="M -3 ${(-len / 2 + 4).toFixed(1)} L 0 ${(-len / 2).toFixed(1)} L 3 ${(-len / 2 + 4).toFixed(1)}"/>` +
-    `</g></svg>`;
-}
+const mToFt = (m) => m * 3.28084;
+const feet = (ft) => (Math.round(ft / 10) * 10).toLocaleString('en-US') + ' ft';
 function profilePanel(lon, lat) {
-  const order = [['250hPa', '250'], ['500hPa', '500'], ['850hPa', '850'], ['surface', 'sfc']];
+  const order = [['250hPa', '250 mb'], ['500hPa', '500 mb'], ['850hPa', '850 mb'], ['surface', 'ground']];
   const colors = { '250hPa': 'rgba(255,200,110,.98)', '500hPa': 'rgba(200,230,160,.95)', '850hPa': 'rgba(160,210,255,.95)', surface: 'rgba(120,190,255,.95)' };
-  let rows = '', why = '';
+  const usual = { '250hPa': 34000, '500hPa': 18300, '850hPa': 4800, surface: 0 };
+  const sfc = profileFields.surface, ground = sfc ? mToFt(Math.max(0, sfc.sample(lon, lat, ft).elev || 0)) : 0;
+  const known = !!(sfc && sfc.frames[0].elev);
+  const TOP = 40000, H = 176, y = (f) => 170 - f / TOP * 152;
+  let g = '', why = '', rows = [];
+  for (let k = 0; k <= 40; k += 10) g += `<line x1="34" x2="318" y1="${y(k * 1000)}" y2="${y(k * 1000)}" class="vp-grid"/><text x="30" y="${y(k * 1000) + 3}" class="vp-ax" text-anchor="end">${k ? k + 'k' : '0'}</text>`;
+  if (known && ground > 250) g += `<rect x="34" width="284" y="${y(ground).toFixed(1)}" height="${(y(0) - y(ground)).toFixed(1)}" class="vp-dirt"/>`;
   for (const [lv, lab] of order) {
     const pf = profileFields[lv];
-    if (!pf) { const w = profileWhy[lv] || {}; rows += `<div class="vp-row miss"><span class="vp-lv">${lab}</span><span>${w.short || 'not fetching'}</span></div>`; why = why || w.long || ''; continue; }
-    const w = pf.sample(lon, lat, ft), spd = Math.hypot(w.u, w.v), mph = msToMph(spd), fromDir = windFrom(w.u, w.v);
-    const temp = w.t !== undefined ? ` <span class="dim">${cToF(w.t).toFixed(0)}°F</span>` : '';
-    rows += `<div class="vp-row"><span class="vp-lv">${lab}</span>${windArrowSVG(fromDir, mph, colors[lv])}` +
-            `<b>${mph.toFixed(0)}</b> <span class="dim">mph ${compass(fromDir)}</span>${temp}</div>`;
+    if (!pf) { const w = profileWhy[lv] || {}; why = why || w.long || ''; rows.push({ lab, at: usual[lv], off: w.short || 'not fetching', lv }); continue; }
+    const w = pf.sample(lon, lat, ft), at = lv === 'surface' ? ground : w.hgt !== undefined ? mToFt(w.hgt) : usual[lv];
+    if (lv !== 'surface' && known && w.hgt !== undefined && at < ground - 30) { rows.push({ lab, at, off: 'below the ground here', lv }); continue; }
+    rows.push({ lab, at, lv, mph: msToMph(Math.hypot(w.u, w.v)), from: windFrom(w.u, w.v), t: w.t, real: lv === 'surface' ? known : w.hgt !== undefined });
   }
-  return `<div class="vp"><div class="vp-h">vertical profile — wind with height</div>${rows}${why ? `<div class="ro-note">${esc(why)}</div>` : ''}</div>`;
+  let floor = H;                                            // keep the words from landing on each other; the dot stays at its true height
+  for (const r of rows.slice().reverse()) { r.ty = Math.min(y(r.at) - 4, floor - 1); floor = r.ty - 14; }
+  for (const r of rows) {
+    const c = colors[r.lv], yy = y(r.at).toFixed(1);
+    g += `<line x1="34" x2="318" y1="${yy}" y2="${yy}" stroke="${c}" stroke-width="1" opacity=".45"/><circle cx="42" cy="${yy}" r="3.4" fill="${c}"/>`;
+    g += `<text x="52" y="${r.ty.toFixed(1)}" class="vp-t"><tspan class="vp-b">${r.lab}</tspan>${r.off ? '' : `<tspan class="vp-d" dx="5">${r.lv === 'surface' && !r.real ? '' : (r.real ? '' : 'about ') + feet(r.at)}</tspan>`}</text>`;
+    if (r.off) { g += `<text x="318" y="${r.ty.toFixed(1)}" class="vp-t vp-off" text-anchor="end">${esc(r.off)}</text>`; continue; }
+    const len = Math.max(6, Math.min(20, 5 + r.mph * 0.14)), my = r.ty - 4;
+    g += `<g transform="translate(178 ${my.toFixed(1)}) rotate(${((r.from + 180) % 360).toFixed(0)})" stroke="${c}" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M0 ${len / 2} V${-len / 2} M-3 ${-len / 2 + 4} L0 ${-len / 2} L3 ${-len / 2 + 4}"/></g>`;
+    g += `<text x="196" y="${r.ty.toFixed(1)}" class="vp-t"><tspan class="vp-b">${r.mph.toFixed(0)}</tspan><tspan class="vp-d" dx="4">mph ${compass(r.from)}</tspan></text>`;
+    if (r.t !== undefined) g += `<text x="318" y="${r.ty.toFixed(1)}" class="vp-t vp-d" text-anchor="end">${cToF(r.t).toFixed(0)}°F</text>`;
+  }
+  return `<div class="vp"><div class="vp-h">wind with height — feet above sea level</div><svg class="vp-svg" viewBox="0 0 322 ${H}" role="img" aria-label="Wind at each pressure level, drawn at its real height">${g}</svg>${why ? `<div class="ro-note">${esc(why)}</div>` : ''}</div>`;
 }
 function row(label, w, color, mode) {
   const spd = Math.hypot(w.u, w.v);
@@ -1290,7 +1557,7 @@ function row(label, w, color, mode) {
          `<b style="color:${color}">${msToMph(spd).toFixed(0)} mph</b> <span class="dim">from ${compass(windFrom(w.u, w.v))}</span>${temp}</div>`;
 }
 function setHighlight(mode) {
-  highlightMode = highlightMode === mode ? null : mode;
+  highlightMode = highlightMode === mode ? null : mode;   // tapping the active row clears it
   applyHighlightClasses();
   clearFx();
 }
@@ -1302,7 +1569,7 @@ const fmtLat = l => Math.abs(l).toFixed(1) + '°' + (l >= 0 ? 'N' : 'S');
 const fmtLon = l => Math.abs(l).toFixed(1) + '°' + (l >= 0 ? 'E' : 'W');
 function compass(d) { return ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(d / 45) % 8]; }
 async function loadStation() {
-  if (!RG_API.station) { document.getElementById('station').hidden = true; return; }
+  if (!RG_API.station) { document.getElementById('station').hidden = true; return; }   // a copy with no station says nothing about one
   try {
     const s = await RG_API.station();
     const el = document.getElementById('station');

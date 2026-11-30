@@ -1,3 +1,12 @@
+/* rgmeteo — the notice strip under the top bar. One line per thing that isn't fetching, in
+ * plain words, with a Try again button where trying again makes sense. Nothing on the page
+ * is allowed to fail quietly: a missing layer either draws real data or shows up here.
+ *
+ *   rgNotices.set(key, { text, kind, retry })   kind: 'bad' (default) | 'info'
+ *   rgNotices.clear(key)
+ *   rgJSON(url, what)   fetch + parse; throws an Error whose message is plain words, and
+ *                       carries the server's `notFetching` object as err.miss when there is one
+ */
 (function () {
   const items = new Map();
   let box = null, lastH = 0;
@@ -28,12 +37,13 @@
       b.appendChild(row);
     }
     b.hidden = items.size === 0;
-    const h = b.offsetHeight;
+    const h = b.offsetHeight;                       // the strip takes real room, so the globe re-fits under it
     if (h !== lastH) { lastH = h; window.dispatchEvent(new Event('resize')); }
   }
   window.rgNotices = {
     set(key, { text, kind = 'bad', retry = null }) {
       const was = items.get(key);
+      // Same words with a retry still pending would leave the button stuck on "Trying…", so redraw those.
       if (was && was.text === text && was.kind === kind && !was.retry && !retry) return;
       items.set(key, { text, kind, retry });
       render();
@@ -49,7 +59,7 @@
       throw new Error(local ? "rgmeteo's own server isn't answering." : `${what} couldn't be reached from this device.`);
     }
     let body = null;
-    try { body = await r.json(); } catch (_) {  }
+    try { body = await r.json(); } catch (_) { /* not JSON: handled below */ }
     if (r.ok && body !== null) return body;
     const err = new Error(
       body && body.notFetching ? body.notFetching.reason

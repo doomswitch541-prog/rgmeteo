@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const { httpsGet, plainReason: reasonFor, fail } = require('./fetch');
 const grib = require('./grib2');
+// client level name -> grib-filter lev_ parameter
 const LEVEL_PARAM = {
   surface: '10_m_above_ground',
   '850hPa': '850_mb',
@@ -9,9 +10,10 @@ const LEVEL_PARAM = {
   '250hPa': '250_mb',
 };
 const LEVELS = Object.keys(LEVEL_PARAM);
-const DEG = Number(process.env.RGMETEO_RES || 1);
+const DEG = Number(process.env.RGMETEO_RES || 1);          // output grid resolution, degrees
 const DEFAULT_HOURS = Number(process.env.RGMETEO_HOURS || 24);
-const MAX_HOURS = 48;
+const MAX_HOURS = 48;                                       // expand cap (all these fhours are reliably posted)
+// A test override: explicit forecast-hour list.
 const FHOURS_ENV = process.env.RGMETEO_FHOURS
   ? process.env.RGMETEO_FHOURS.split(',').map(s => parseInt(s, 10)).filter(n => !isNaN(n))
   : null;
@@ -19,6 +21,8 @@ function clampHours(hours) {
   const h = Number(hours);
   return Math.max(6, Math.min(MAX_HOURS, Math.round(Number.isFinite(h) ? h : DEFAULT_HOURS)));
 }
+// forecast-hour set for a requested span: hourly near-term, coarsening as the window grows
+// (like weather apps — dense hourly ticks now, expandable further out).
 function fhoursFor(hours) {
   hours = clampHours(hours);
   const step = hours <= 12 ? 1 : hours <= 24 ? 3 : 6;
@@ -29,6 +33,7 @@ function fhoursFor(hours) {
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const NOMADS_HOST = 'nomads.ncep.noaa.gov';
 const NOMADS = `https://${NOMADS_HOST}/cgi-bin/filter_gfs_0p25.pl`;
+// What went wrong, as a sentence for the page (the GFS-only cases; the rest is lib/fetch.js).
 function plainReason(e) {
   if (e && e.code === 'RG_NOTGRIB') return "NOAA answered, and what it sent wasn't a weather file.";
   if (e && e.code === 'RG_NOCYCLE') return `NOAA has no finished GFS run from the last two days (last answer: ${e.http}).`;
@@ -44,11 +49,14 @@ function filterUrl({ cycleDate, cycleHour, fhour, vars, levs }) {
   const lv = levs.map((l) => `lev_${l}=on`).join('&');
   return `${NOMADS}?file=${file}&${v}&${lv}&leftlon=0&rightlon=360&toplat=90&bottomlat=-90&subregion=&dir=${dir}`;
 }
+// Find the most recent GFS cycle whose furthest needed forecast hour is already posted.
+// 403/404 mean "that run isn't up yet", so keep looking older. A dead connection stops the
+// search at once, because seven more tries would only make the page wait.
 async function latestCycle() {
-  const need = MAX_HOURS;
+  const need = MAX_HOURS;   // require the whole expandable window to exist, so expand never 404s
   const now = new Date();
   let last = null;
-  for (let back = 0; back < 8; back++) {
+  for (let back = 0; back < 8; back++) {                    // scan ~2 days of 6-hourly cycles
     const t = new Date(now.getTime() - back * 6 * 3600 * 1000);
     const cycleHour = Math.floor(t.getUTCHours() / 6) * 6;
     const cycleDate = `${t.getUTCFullYear()}${pad(t.getUTCMonth() + 1)}${pad(t.getUTCDate())}`;
@@ -60,19 +68,20 @@ async function latestCycle() {
   }
   throw Object.assign(fail('RG_NOCYCLE', 'no cycle'), { http: last });
 }
-function regrid(msg, offset = 0, scale = 1) {
+// Downsample + reorient one decoded GRIB message to the client grid (la1=90, N→S, 0→360).
+function regrid(msg, offset = 0, scale = 1) {   // e.g. temp K->°C: offset -273.15; pressure Pa->hPa: scale 0.01
   const g = msg.header, src = msg.values;
   const outNx = Math.round(360 / DEG), outNy = Math.round(180 / DEG) + 1;
   const out = new Array(outNx * outNy);
   for (let r = 0; r < outNy; r++) {
     const lat = 90 - r * DEG;
-    let js = Math.round((lat - g.la1) / g.dy);
+    let js = Math.round((lat - g.la1) / g.dy);              // GFS rows run south->north
     if (js < 0) js = 0; else if (js >= g.ny) js = g.ny - 1;
     for (let i = 0; i < outNx; i++) {
       const lon = i * DEG;
-      let is = Math.round((lon - g.lo1) / g.dx);
+      let is = Math.round((lon - g.lo1) / g.dx);            // GFS cols run west->east, 0..360
       is = ((is % g.nx) + g.nx) % g.nx;
-      out[r * outNx + i] = Math.round((src[js * g.nx + is] * scale + offset) * 10) / 10;
+      out[r * outNx + i] = Math.round((src[js * g.nx + is] * scale + offset) * 10) / 10;  // round to 0.1; shrinks JSON
     }
   }
   return { data: out, nx: outNx, ny: outNy };
@@ -80,13 +89,19 @@ function regrid(msg, offset = 0, scale = 1) {
 function outHeader() {
   return { nx: Math.round(360 / DEG), ny: Math.round(180 / DEG) + 1, lo1: 0, la1: 90, dx: DEG, dy: DEG };
 }
+// One forecast-hour frame: wind (UGRD/VGRD) + temperature (TMP) + humidity (RH) at the
+// level, plus mean-sea-level pressure (PRMSL). Surface uses 10 m wind / 2 m temp+RH; a
+// pressure level uses wind/temp/RH at that isobaric level. One HTTP request, messages
+// picked by GRIB parameter. TMP K->°C, PRMSL Pa->hPa.
 async function fetchFrame(cycle, level, fhour) {
   const isSurface = level === 'surface';
+  // Surface frame also carries CAPE (surface-based, J/kg) for the instability overlay; each
+  // upper level carries its geopotential HEIGHT (gpm) for height contours (ridges/troughs).
   const levs = isSurface
     ? ['10_m_above_ground', '2_m_above_ground', 'mean_sea_level', 'surface']
     : [LEVEL_PARAM[level], 'mean_sea_level'];
   const vars = isSurface
-    ? ['UGRD', 'VGRD', 'TMP', 'RH', 'PRMSL', 'CAPE']
+    ? ['UGRD', 'VGRD', 'TMP', 'RH', 'PRMSL', 'CAPE', ...(fhour === 0 ? ['HGT'] : [])]   // HGT at the surface = how high the ground is
     : ['UGRD', 'VGRD', 'TMP', 'RH', 'PRMSL', 'HGT'];
   const url = filterUrl({ cycleDate: cycle.cycleDate, cycleHour: cycle.cycleHour, fhour, vars, levs });
   const r = await httpsGet(url);
@@ -97,17 +112,24 @@ async function fetchFrame(cycle, level, fhour) {
   const um = pick(2, 2), vm = pick(2, 3), tm = pick(0, 0), rm = pick(1, 1), pm = pick(3, 1);
   if (!um || !vm) throw fail('RG_PLAIN', `NOAA's file for hour ${fhour} came without wind in it.`);
   const frame = { u: regrid(um).data, v: regrid(vm).data };
-  if (tm) frame.t = regrid(tm, -273.15).data;
-  if (rm) frame.rh = regrid(rm).data;
-  if (pm) frame.mslp = regrid(pm, 0, 0.01).data;
-  if (isSurface) { const cm = pick(7, 6); if (cm) frame.cape = regrid(cm).data; }
-  else { const hm = pick(3, 5); if (hm) frame.hgt = regrid(hm).data; }
+  if (tm) frame.t = regrid(tm, -273.15).data;        // °C
+  if (rm) frame.rh = regrid(rm).data;                // %
+  if (pm) frame.mslp = regrid(pm, 0, 0.01).data;     // hPa
+  if (isSurface && fhour === 0) {
+    const em = msgs.find((m) => m.header.paramCategory === 3 && m.header.paramNumber === 5 && m.header.surfType1 === 1);
+    if (em) frame.elev = regrid(em).data;                                                   // the ground, m above sea level
+  }
+  if (isSurface) { const cm = pick(7, 6); if (cm) frame.cape = regrid(cm).data; }        // CAPE J/kg (cat 7, num 6)
+  else { const hm = pick(3, 5); if (hm) frame.hgt = regrid(hm).data; }                    // geopotential height gpm (cat 3, num 5)
   return frame;
 }
+// One dropped connection out of nine shouldn't lose the whole level: a second try, right away.
 async function fetchFrameTwice(cycle, level, fhour) {
   try { return await fetchFrame(cycle, level, fhour); }
   catch (_) { return fetchFrame(cycle, level, fhour); }
 }
+// Fetch all frames for a level+cycle over the given forecast hours (in parallel — polite
+// but fast; NOMADS handles a handful of concurrent subset requests fine).
 async function fetchLevel(cycle, level, fhours) {
   const frames = await Promise.all(fhours.map((fh) => fetchFrameTwice(cycle, level, fh)));
   return {
@@ -120,6 +142,7 @@ async function fetchLevel(cycle, level, fhours) {
     frames,
   };
 }
+// ---- disk cache (per cycle+level+res+range), so restarts are instant and NOMADS stays happy ----
 function cachePath(cycle, level, tag) {
   return path.join(DATA_DIR, `gfs_${cycle.cycleDate}${pad(cycle.cycleHour)}z_${level}_${DEG}deg_${tag}.json`);
 }
@@ -130,6 +153,8 @@ function writeCache(cycle, level, tag, field) {
   try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(cachePath(cycle, level, tag), JSON.stringify(field)); }
   catch (e) { console.error(`rgmeteo: couldn't save ${level} ${tag} to disk: ${e.message}`); }
 }
+// The newest saved run for a level whose forecast hours still reach right now. An older file
+// is all past tense, so it doesn't count. Same run: prefer the range asked for, then the longest.
 function savedRun(level, tag) {
   let names;
   try { names = fs.readdirSync(DATA_DIR); } catch (_) { return null; }
@@ -151,7 +176,7 @@ function savedRun(level, tag) {
 let cycleCache = null, cycleCachedAt = 0, cycleAsk = null;
 async function currentCycle() {
   if (cycleCache && Date.now() - cycleCachedAt < 30 * 60 * 1000) return cycleCache;
-  if (!cycleAsk) {
+  if (!cycleAsk) {                                          // everyone asking at once shares one check
     cycleAsk = latestCycle()
       .then((c) => {
         if (!cycleCache || cycleCache.cycleDate !== c.cycleDate || cycleCache.cycleHour !== c.cycleHour) memo.clear();
@@ -162,9 +187,9 @@ async function currentCycle() {
   }
   return cycleAsk;
 }
-const memo = new Map();
-const asking = new Map();
-const state = { lastOk: null, lastMiss: null };
+const memo = new Map();                                     // cycle:level:range -> field
+const asking = new Map();                                   // same key -> the fetch already under way
+const state = { lastOk: null, lastMiss: null };             // for /api/health
 async function getField(level, hours = DEFAULT_HOURS) {
   if (!LEVELS.includes(level)) level = 'surface';
   const h = clampHours(hours);
@@ -193,4 +218,4 @@ async function getField(level, hours = DEFAULT_HOURS) {
     throw Object.assign(new Error(`GFS ${level} isn't fetching. ${miss.reason}`), { miss });
   }
 }
-module.exports = { getField, LEVELS, state, latestCycle, fetchFrameTwice, fhoursFor, outHeader };
+module.exports = { getField, LEVELS, state, latestCycle, fetchFrameTwice, fhoursFor, outHeader };   // the last four are for the GitHub wind builder

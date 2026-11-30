@@ -1,3 +1,4 @@
+/* rgmeteo — reads one small wind file (lib/windpack.js made it) back into a frame of arrays. */
 window.rgUnpackWind = async function rgUnpackWind(blob) {
   const b = new Uint8Array(await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
   const hl = new DataView(b.buffer).getUint32(0, true), head = JSON.parse(new TextDecoder().decode(b.subarray(4, 4 + hl)));
@@ -6,7 +7,7 @@ window.rgUnpackWind = async function rgUnpackWind(blob) {
   const frame = {};
   fields.forEach(([k, step], f) => {
     const out = new Float32Array(n);
-    let first = 0;
+    let first = 0;                                          // the value at the start of the row above
     for (let y = 0; y < ny; y++) {
       let q = first;
       for (let x = 0; x < nx; x++) {

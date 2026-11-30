@@ -1,3 +1,10 @@
+/* The heavy part of the pictures, off the main thread, with what the browser has built in.
+ * Same rule as the local one: alpha 0 = nobody can see here, 1 = looked and nothing there,
+ * 2+ = something.
+ *   mrms    gzipped GRIB2 (PNG-packed, 16-bit, 0.01 degree) -> radar colors at 0.02 degree
+ *   clouds  infrared gray -> white by how cold the tops are, warm ground clear
+ *   tiles   RainViewer web-mercator tiles -> one equirect world picture
+ */
 'use strict';
 const lerpStops = (stops, x) => {
   if (x <= stops[0][0]) return stops[0].slice(1);
@@ -26,6 +33,7 @@ async function toPNG(W, H, px) {
   cv.getContext('2d').putImageData(new ImageData(px, W, H), 0, 0);
   return cv.convertToBlob({ type: 'image/png' });
 }
+// 16-bit gray, non-interlaced PNG -> { w, h, row(y) } read row by row, so only two rows are held
 async function gray16(b) {
   const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
   if (v.getUint32(0) !== 0x89504e47) throw new Error('not a PNG inside');

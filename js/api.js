@@ -1,7 +1,13 @@
+/* The GITHUB door. No server here: the browser reads public, keyless sources itself.
+ * Same names as the local api.js, so nothing that draws is different.
+ *
+ * Every call is a plain https GET with no key, no cookie, no referrer and nothing about the
+ * visitor in it (no location, no id). The only hosts are the five in HOSTS, and the page's CSP
+ * lists the same five, so the browser refuses anything else even if this file had a bug. */
 window.RG_API = (function () {
   const HOSTS = ['noaa-mrms-pds.s3.amazonaws.com', 'nowcoast.noaa.gov', 'opengeo.ncep.noaa.gov', 'api.rainviewer.com', 'tilecache.rainviewer.com'];
   const MIN = 60e3, HOURS = 12;
-  const US = [-130, 55, -60, 20], GOES = [-135, 50.5, -55, 11], WORLD = [-180, 90, 180, -90];
+  const US = [-130, 55, -60, 20], GOES = [-135, 50.5, -55, 11], WORLD = [-180, 90, 180, -90];   // west, north, east, south
   async function get(url, who) {
     const u = new URL(url);
     if (u.protocol !== 'https:' || !HOSTS.includes(u.hostname)) throw new Error(`${who} pointed somewhere that isn't on the list.`);
@@ -9,12 +15,13 @@ window.RG_API = (function () {
     try {
       const r = await fetch(u, { credentials: 'omit', referrerPolicy: 'no-referrer', signal: stop.signal });
       if (!r.ok) throw Object.assign(new Error(`${who} answered with error ${r.status}.`), { said: true });
-      return await r.blob();
+      return await r.blob();                                // the timer covers the download, too
     } catch (e) {
       if (e.said) throw e;
       throw new Error(stop.signal.aborted ? `${who} was still sending after 45 seconds.` : `${who} couldn't be reached from this device.`);
     } finally { clearTimeout(timer); }
   }
+  /* ---- lists of times, remembered for two minutes ---- */
   const kept = new Map();
   function every(name, fn) {
     const c = kept.get(name);
@@ -24,6 +31,7 @@ window.RG_API = (function () {
     p.catch(() => kept.delete(name));
     return p;
   }
+  // One per 4 minutes for the last two hours, one per 10 before that, and always the newest.
   function thin(times) {
     const now = Date.now(), seen = new Set(), out = [];
     for (const t of times) {
@@ -61,6 +69,7 @@ window.RG_API = (function () {
     const d = JSON.parse(await (await get('https://api.rainviewer.com/public/weather-maps.json', 'RainViewer')).text());
     return new Map(((d.radar && d.radar.past) || []).filter((f) => /^\/v2\/radar\/\w+$/.test(f.path)).map((f) => [f.time * 1000, f.path]));
   });
+  /* ---- the heavy part, in a worker ---- */
   let th = null, id = 0;
   const jobs = new Map();
   function work(job, args) {
@@ -73,6 +82,7 @@ window.RG_API = (function () {
   }
   const SELF = document.currentScript.src;
   const readable = (who) => (e) => { throw new Error(`${who} sent a file that couldn't be read (${e.message}).`); };
+  /* ---- the layers ---- */
   const goes = (wms, source, mode) => ({
     source, box: GOES, times: () => wmsTimes(SAT, wms, source),
     make: (t, size) => wmsPicture(SAT, wms, GOES, size === 'phone' ? 1600 : 3200, size === 'phone' ? 790 : 1580, t, source)
@@ -85,6 +95,8 @@ window.RG_API = (function () {
   });
   const LAYERS = {
     radar: {
+      // Desktop reads NOAA's own files (sharp, 12 hours, knows where radar can't see). A phone
+      // gets NOAA's ready-made picture of the same radar instead: 2 hours, a tenth of the weight.
       region: (size) => (size === 'phone' ? {
         source: "NOAA's radar picture", box: US, marks: false, times: () => wmsTimes(CREF, 'conus_cref_qcd', "NOAA's radar picture"),
         make: (t) => wmsPicture(CREF, 'conus_cref_qcd', US, 1200, 600, t, "NOAA's radar picture"),
@@ -110,6 +122,7 @@ window.RG_API = (function () {
     vapor: { region: () => goes('goes_water_vapor_imagery', 'GOES water vapor'), world: () => globe('global_water_vapor_imagery_mosaic', "NOAA's global water vapor") },
     clouds: { region: () => goes('goes_longwave_imagery', 'GOES infrared', 'clouds'), world: () => globe('global_longwave_imagery_mosaic', "NOAA's global infrared", 'clouds') },
   };
+  /* ---- wind: small files this site's own builder makes from GFS four times a day ---- */
   const HERE = new URL('../wind/', SELF).href;
   const windIndex = () => every('wind', async () => {
     let r;
@@ -119,7 +132,7 @@ window.RG_API = (function () {
     return r.json();
   });
   const fhoursFor = (hours) => { const step = hours <= 12 ? 1 : hours <= 24 ? 3 : 6, a = []; for (let h = 0; h <= hours; h += step) a.push(h); return a; };
-  const frames = new Map();
+  const frames = new Map();                                 // file -> frame, so ranges and levels share what they have in common
   async function wind(level, hours) {
     const ix = await windIndex(), fhours = fhoursFor(hours).filter((h) => ix.hours.includes(h));
     if (!/^\d{10}$/.test(ix.run)) throw new Error("This site's wind list couldn't be read.");
@@ -147,6 +160,7 @@ window.RG_API = (function () {
   }
   return {
     door: 'github',
+    copy: 'GitHub 11/29, 7:08 PM',
     hosts: HOSTS,
     geo: (file, what) => rgJSON(new URL(`../geo/${file}`, SELF).pathname, what),
     wind,

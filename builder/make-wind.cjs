@@ -1,3 +1,6 @@
+/* Runs on GitHub four times a day (and by hand anywhere): fetches the newest GFS run from NOAA
+ * and writes small files for the page.   node make-wind.cjs <folder>
+ * Any level or hour that doesn't come in stops it, so a half-made run never goes up. */
 const fs = require('fs'), path = require('path');
 const gfs = require('./gfs'), { pack } = require('./windpack'), { plainReason } = require('./fetch');
 const OUT = path.resolve(process.argv[2] || 'wind');
@@ -14,7 +17,7 @@ const HOURS = [...new Set([12, 24, 48].flatMap((h) => gfs.fhoursFor(h)))].sort((
       const buf = pack(frame, gfs.outHeader());
       fs.writeFileSync(path.join(dir, `${j.level}_f${String(j.h).padStart(3, '0')}.bin`), buf);
       bytes += buf.length;
-      await new Promise((r) => setTimeout(r, 1200));
+      await new Promise((r) => setTimeout(r, 1200));        // NOAA asks for under 120 requests a minute
     }
   };
   const total = jobs.length;
