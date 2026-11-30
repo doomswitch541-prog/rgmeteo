@@ -158,12 +158,21 @@ window.RG_API = (function () {
     if (age > 14) out.notFetching = { source: 'GFS', level, reason: `This site last made new wind ${Math.round(age)} hours ago.`, at: ix.made };
     return out;
   }
+  async function column(run, fhour) {
+    let r;
+    try { r = await fetch(`${HERE}${run}/column_f${String(fhour).padStart(3, '0')}.bin`, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
+    catch (_) { throw new Error("This site couldn't be reached from this device."); }
+    if (r.status === 404) { kept.delete('wind'); throw new Error('A newer run just replaced this one. Tapping a level gets it.'); }
+    if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
+    return rgUnpackWind(await r.blob());
+  }
   return {
     door: 'github',
-    copy: 'GitHub 11/29, 7:08 PM',
+    copy: 'GitHub 11/29, 7:38 PM',
     hosts: HOSTS,
     geo: (file, what) => rgJSON(new URL(`../geo/${file}`, SELF).pathname, what),
     wind,
+    column,
     station: null,
     async pictureList(layer, size) {
       const out = { layer, notFetching: [] };

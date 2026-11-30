@@ -2,11 +2,15 @@ const fs = require('fs');
 const path = require('path');
 const { httpsGet, plainReason: reasonFor, fail } = require('./fetch');
 const grib = require('./grib2');
+const { pack } = require('./windpack');
 // client level name -> grib-filter lev_ parameter
 const LEVEL_PARAM = {
   surface: '10_m_above_ground',
+  '925hPa': '925_mb',
   '850hPa': '850_mb',
+  '700hPa': '700_mb',
   '500hPa': '500_mb',
+  '300hPa': '300_mb',
   '250hPa': '250_mb',
 };
 const LEVELS = Object.keys(LEVEL_PARAM);
@@ -32,7 +36,9 @@ function fhoursFor(hours) {
 }
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const NOMADS_HOST = 'nomads.ncep.noaa.gov';
-const NOMADS = `https://${NOMADS_HOST}/cgi-bin/filter_gfs_0p25.pl`;
+const nomads = (res) => `https://${NOMADS_HOST}/cgi-bin/filter_gfs_${res}.pl`;
+// NOAA posts a one-degree copy every 3 hours, a sixteenth of the weight. The hours between only come at a quarter degree.
+const resFor = (fhour) => (fhour % 3 === 0 && DEG >= 1 ? '1p00' : '0p25');
 // What went wrong, as a sentence for the page (the GFS-only cases; the rest is lib/fetch.js).
 function plainReason(e) {
   if (e && e.code === 'RG_NOTGRIB') return "NOAA answered, and what it sent wasn't a weather file.";
@@ -43,11 +49,11 @@ const isGrib = (r) => r.code === 200 && r.buf.slice(0, 4).toString() === 'GRIB';
 const pad = (n, w = 2) => String(n).padStart(w, '0');
 const fh3 = (n) => pad(n, 3);
 function filterUrl({ cycleDate, cycleHour, fhour, vars, levs }) {
-  const file = `gfs.t${pad(cycleHour)}z.pgrb2.0p25.f${fh3(fhour)}`;
+  const res = resFor(fhour), file = `gfs.t${pad(cycleHour)}z.pgrb2.${res}.f${fh3(fhour)}`;
   const dir = `%2Fgfs.${cycleDate}%2F${pad(cycleHour)}%2Fatmos`;
   const v = vars.map((x) => `var_${x}=on`).join('&');
   const lv = levs.map((l) => `lev_${l}=on`).join('&');
-  return `${NOMADS}?file=${file}&${v}&${lv}&leftlon=0&rightlon=360&toplat=90&bottomlat=-90&subregion=&dir=${dir}`;
+  return `${nomads(res)}?file=${file}&${v}&${lv}&leftlon=0&rightlon=360&toplat=90&bottomlat=-90&subregion=&dir=${dir}`;
 }
 // Find the most recent GFS cycle whose furthest needed forecast hour is already posted.
 // 403/404 mean "that run isn't up yet", so keep looking older. A dead connection stops the
@@ -122,6 +128,47 @@ async function fetchFrame(cycle, level, fhour) {
   if (isSurface) { const cm = pick(7, 6); if (cm) frame.cape = regrid(cm).data; }        // CAPE J/kg (cat 7, num 6)
   else { const hm = pick(3, 5); if (hm) frame.hgt = regrid(hm).data; }                    // geopotential height gpm (cat 3, num 5)
   return frame;
+}
+// The whole column of air at one forecast hour: wind, temperature and height at every level below,
+// plus the 10 m wind and 2 m temperature, in one request. Keys are 'u:850', 't:850', 'h:850' (m), 'u:sfc'...
+const COLUMN = [925, 850, 700, 500, 400, 300, 250, 200];
+const COLUMN_HOURS = []; for (let h = 0; h <= MAX_HOURS; h += 3) COLUMN_HOURS.push(h);
+async function fetchColumn(cycle, fhour) {
+  const r = await httpsGet(filterUrl({ cycleDate: cycle.cycleDate, cycleHour: cycle.cycleHour, fhour, vars: ['UGRD', 'VGRD', 'TMP', 'HGT'], levs: ['10_m_above_ground', '2_m_above_ground', ...(fhour === 0 ? ['surface'] : []), ...COLUMN.map((p) => p + '_mb')] }));
+  if (r.code !== 200) throw Object.assign(fail('RG_HTTP', `column hour ${fhour}`), { http: r.code });
+  if (!isGrib(r)) throw fail('RG_NOTGRIB', `column hour ${fhour}`);
+  const msgs = grib.decodeAll(r.buf), out = {};
+  const pick = (cat, num, type, val) => msgs.find((m) => m.header.paramCategory === cat && m.header.paramNumber === num && m.header.surfType1 === type && (val === undefined || m.header.surfVal1 === val));
+  const put = (key, m, off) => { if (!m) throw fail('RG_PLAIN', `NOAA's column for hour ${fhour} came without ${key}.`); out[key] = regrid(m, off).data; };
+  put('u:sfc', pick(2, 2, 103, 10)); put('v:sfc', pick(2, 3, 103, 10)); put('t:sfc', pick(0, 0, 103, 2), -273.15);
+  for (const p of COLUMN) { put('u:' + p, pick(2, 2, 100, p * 100)); put('v:' + p, pick(2, 3, 100, p * 100)); put('t:' + p, pick(0, 0, 100, p * 100), -273.15); put('h:' + p, pick(3, 5, 100, p * 100)); }
+  if (fhour === 0) { const e = pick(3, 5, 1); if (e) out['e:sfc'] = regrid(e).data; }
+  return out;
+}
+async function fetchColumnTwice(cycle, fhour) {
+  try { return await fetchColumn(cycle, fhour); }
+  catch (_) { return fetchColumn(cycle, fhour); }
+}
+// For the local server: one hour's column of the run the page is on, packed small. Kept in memory for that run only.
+const columns = new Map();
+async function getColumn(run, fhour) {
+  if (!COLUMN_HOURS.includes(fhour)) return null;
+  try {
+    const c = await currentCycle(), now = c.cycleDate + pad(c.cycleHour);
+    if (run !== now) return null;
+    const key = now + ':' + fhour;
+    if (!columns.has(key)) {
+      for (const k of columns.keys()) if (!k.startsWith(now)) columns.delete(k);
+      const p = fetchColumnTwice(c, fhour).then((fr) => pack(fr, outHeader()));
+      p.catch(() => columns.delete(key));
+      columns.set(key, p);
+    }
+    return await columns.get(key);
+  } catch (e) {
+    const miss = { source: 'GFS', host: NOMADS_HOST, level: 'column', reason: plainReason(e), at: new Date().toISOString() };
+    console.error(`rgmeteo: GFS column isn't fetching. ${miss.reason}`);
+    throw Object.assign(new Error(miss.reason), { miss });
+  }
 }
 // One dropped connection out of nine shouldn't lose the whole level: a second try, right away.
 async function fetchFrameTwice(cycle, level, fhour) {
@@ -218,4 +265,4 @@ async function getField(level, hours = DEFAULT_HOURS) {
     throw Object.assign(new Error(`GFS ${level} isn't fetching. ${miss.reason}`), { miss });
   }
 }
-module.exports = { getField, LEVELS, state, latestCycle, fetchFrameTwice, fhoursFor, outHeader };   // the last four are for the GitHub wind builder
+module.exports = { getField, LEVELS, state, getColumn, latestCycle, fetchFrameTwice, fetchColumnTwice, fhoursFor, outHeader, COLUMN_HOURS };   // the last six are for the GitHub wind builder

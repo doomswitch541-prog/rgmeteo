@@ -105,6 +105,20 @@ button, .navlink, .lp-opt { touch-action: manipulation; }
 .vp-d { fill: var(--dim); }
 .vp-off { fill: var(--jet); }
 .vp-dirt { fill: rgba(150,120,80,.22); }
+.vp-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+.vp-tab { background: transparent; border: 1px solid var(--line); color: var(--dim); border-radius: 8px; font: inherit; font-size: 12px; padding: 6px 10px; min-height: 34px; cursor: pointer; }
+.vp-tab.on { color: var(--text); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.vp-miss { color: var(--jet); font-size: 12.5px; }
+.hodo { max-width: 300px; margin: 4px auto 0; border-radius: 10px; background: rgba(255,255,255,.02); }
+.hodo-dot { cursor: pointer; outline: none; }
+.hodo-dot:focus-visible circle:first-child { stroke: var(--accent); stroke-width: 1.5; }
+.hodo-say { font-size: 12.5px; line-height: 1.5; margin-top: 4px; }
+.hodo-sh b { color: var(--jet); font-size: 15px; }
+.compare-pop { min-width: 290px; }
+.cmp-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 8px; }
+.lp-ft { margin-left: auto; color: var(--faint); font-size: 10px; white-space: nowrap; }
+.lp-h.cool { color: rgb(120,190,255); }
+.lp-h.warm { color: rgb(255,200,110); }
 .touch-dot { position: fixed; left: -26px; top: -26px; width: 52px; height: 52px; border-radius: 50%; z-index: 99; pointer-events: none;
   display: grid; place-items: center; font: 600 10px ui-monospace, Menlo, monospace; color: #fff; border: 2px solid; }
 .touch-dot.map { background: rgba(111,183,221,.25); border-color: var(--accent); }
@@ -173,6 +187,13 @@ button, .navlink, .lp-opt { touch-action: manipulation; }
   .ro-body > .ro-row:not(.cmp):not(.shear) span:first-child { width: 58px; }
   .ro-body > .ro-row .dim { font-size: 11px; }
   .ro-body > .ro-row .fr { display: none; }
+  .readout.hodo-on .ro-body > .ro-row:not(.cmp):not(.shear) { display: none; }
+  .readout.hodo-on { max-height: 92%; padding-bottom: 6px; }
+  .readout.hodo-on .ro-h, .readout.hodo-on .ro-hint { display: none; }
+  .readout.hodo-on .ro-city { margin-bottom: 2px; }
+  .readout.hodo-on .vp { margin-top: 4px; padding-top: 4px; border-top: 0; }
+  .readout.hodo-on .hodo { max-width: 232px; }
+  .readout.hodo-on .hodo-say { font-size: 12px; line-height: 1.4; margin-top: 0; }
   #stage.reading .legend { bottom: 62px; }
   .ro-row b, .ro-row .dim { white-space: nowrap; }
   .zoomctl { top: 10px; right: 10px; }

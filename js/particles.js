@@ -1,4 +1,4 @@
-const MAX_AGE = 90;         // frames a particle lives before respawn
+const MAX_AGE = 150;        // beats (sixtieths of a second) a particle lives before respawn
 const STEP = 0.10;          // deg-per-(m/s) advance scale — tuned for visible motion
 class ParticleField {
   constructor(field, count) {
@@ -106,7 +106,7 @@ class ParticleField {
   drawTrails(ctx, globe, mode, boost) {
     const core = (mode === 'upper' ? 1.3 : 1.1) * (boost ? 1.7 : 1);
     const maxSeg = Math.min(globe.R * 0.3, 50);
-    const NB = 8, maxS = mode === 'lower' ? 25 : 60;   // matches layerColor's per-mode speed scale
+    const NB = 8, maxS = this.top || (mode === 'lower' ? 25 : 60);   // the speed that's drawn brightest; a higher layer underneath gets the higher scale
     const halo = new Path2D();
     const bins = new Array(NB);
     for (let i = 0; i < NB; i++) bins[i] = new Path2D();
@@ -126,7 +126,7 @@ class ParticleField {
     ctx.strokeStyle = 'rgba(4,10,16,0.55)'; ctx.lineWidth = core + 1.5; ctx.stroke(halo);
     ctx.lineWidth = core;
     for (let i = 0; i < NB; i++) {
-      ctx.strokeStyle = layerColor(mode, (i + 0.5) / NB * maxS, boost);
+      ctx.strokeStyle = layerColor(mode, (i + 0.5) / NB * (mode === 'lower' ? 25 : 60), boost);
       ctx.stroke(bins[i]);
     }
   }

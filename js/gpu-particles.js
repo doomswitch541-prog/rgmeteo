@@ -22,10 +22,10 @@ class GPUParticles {
     if (gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS) < 2) throw new Error('no vertex texture fetch');
     this.DIM = dim; this.N = dim * dim;
     this.uvMax = 60;            // wind pack scale (m/s) — covers the jet
-    this.fade = 0.93;           // trail decay per frame
+    this.fade = 0.955;          // trail decay per beat
     this.dt = 0.0033;           // deg advanced per (m/s) per frame — matches the CPU feel
     this.speedMul = 1;
-    this.dropRate = 0.012;      // per-frame respawn probability (≈ CPU MAX_AGE)
+    this.dropRate = 0.007;      // per-frame respawn probability (≈ CPU MAX_AGE)
     this.windTex = [null, null]; this.windReady = false;
     this.trail = [null, null]; this.trailFB = [null, null]; this.tw = 0; this.th = 0;
     this._programs();

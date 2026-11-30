@@ -30,15 +30,14 @@ let isoSig = null, isoCfg = null;   // cache key (field-kind:step:frame) + the a
 let gpuCanvas = null, gpuParticles = null, gpuAvail = false, useGPU = false;
 let gpuWindFrame = -1, gpuWasActive = false;
 let lastClickLon = null, lastClickLat = null;    // last read point, for the vertical profile
-const ALL_LEVELS = ['surface', '850hPa', '500hPa', '250hPa'];
-const profileFields = {};     // level -> ParticleField, for the click-to-read vertical profile
+const STACK = ['surface', '925hPa', '850hPa', '700hPa', '500hPa', '300hPa', '250hPa'];   // every level there's a map of, bottom to top
 // Render model: `layers` = one field normally, two in compare (lower + upper), all read
 // at the SAME instant `ft` (SPEC §3: one evolving state, every view agrees).
 let layers = [];              // [{ field, mode:'speed'|'lower'|'upper', level }]
 let compare = false;
 let highlightMode = null;     // in compare: 'lower'|'upper' to isolate that flow on the globe, or null
 let level = 'surface';        // single-mode level
-let upperLevel = '250hPa';    // compare: the upper level vs surface
+let lowerLevel = 'surface', upperLevel = '250hPa';   // compare: the two levels, the lower one drawn cool and the upper one warm
 let cities = [];              // [{n,c,lat,lon}] for nearest-city read-out
 let borders = [];             // [[ [lon,lat], ... ]] country boundary lines (canvas globe)
 let stateBorders = [];        // state/province boundary lines (canvas globe; GL bakes them in the shader)
@@ -108,7 +107,7 @@ async function boot() {
   if (badge) badge.hidden = RG_API.door !== 'local';        // the main copy wears no badge
   buildLevelButtons();
   buildLayersMenu();
-  bind('compareBtn', 'onclick', toggleCompare); syncCompareBtn();
+  buildCompareMenu(); syncCompareBtn();
   bind('playBtn', 'onclick', togglePlay);
   const pb = document.getElementById('playBtn'); if (pb) pb.textContent = playing ? '❚❚' : '▶';
   bind('speedBtn', 'onclick', cycleLoop);
@@ -119,6 +118,14 @@ async function boot() {
   const eb = document.getElementById('expandBtn'); if (eb) eb.textContent = rangeHours + 'h';
   document.getElementById('readout').addEventListener('click', (e) => {
     if (e.target.closest('.ro-x')) return closeRead();
+    const tab = e.target.closest('[data-col]'), dot = e.target.closest('.hodo-dot');
+    const again = () => { if (lastClickLon !== null) readGeo({ lon: lastClickLon, lat: lastClickLat }); };
+    if (tab) {
+      if (tab.dataset.col === 'again') for (const [k, c] of columns) if (c.why) columns.delete(k);
+      if (tab.dataset.col !== 'again') { colView = tab.dataset.col; try { localStorage.setItem('rgmeteo-column', colView); } catch (_) { /* private window */ } }
+      return again();
+    }
+    if (dot) { const key = dot.dataset.key; if (!pair.includes(key)) pair = [pair[1], key]; return again(); }
     if (e.target.closest('.ro-sum')) return shrinkRead(!roSmall);
     const r = e.target.closest('.ro-row.cmp'); if (r) setHighlight(r.dataset.mode);   // tap a Compare row to light up that flow
   });
@@ -705,8 +712,7 @@ function gfsNotice(bad, old, split) {
   else rgNotices.clear('gfs');
 }
 function retryGfs() {
-  for (const k in profileFields) delete profileFields[k];
-  capeField = null; capeTried = null;
+  columns.clear(); capeField = null; capeTried = null;
   rebuildLayers();
 }
 // How many arrows: by how much globe is really on screen, so a phone isn't buried in dots and a
@@ -725,10 +731,18 @@ function viewBox() {
   const w = Math.min(360, 2 * Math.asin(Math.min(1, hx)) * R2D * 1.2 / Math.max(0.2, Math.cos(far * D2R)));
   return { lon: globe.lon0, lat: globe.lat0, w, h };
 }
-// A small globe moves its arrows farther so they read as streaks, and keeps their trails longer.
-const reach = () => clamp(Math.pow(430 / globe.R, 0.75), 0.75, 2.4);
-const trailKeep = () => 0.92 + 0.032 * clamp((520 - globe.R) / 330, 0, 1);
-function makeLayer(data, mode, lvl, count) { return { field: new ParticleField(data, count), mode, level: lvl }; }
+// Arrows move at the same speed on the screen no matter how close the view is: about 9 pixels a
+// second for a 22 mph wind on a phone and 11 on a big screen, and twice the wind is twice the speed.
+// (It used to be tied to the globe's size, so zooming in made the same wind look over 4 times faster.)
+const pxPerMs = () => 0.9 * Math.pow(clamp(Math.min(W, H) / 400, 0.8, 3), 0.35);
+const reach = () => pxPerMs() / 60 / (globe.R * D2R) / (0.10 / 30);
+const trailKeep = () => 0.958;
+function makeLayer(data, mode, lvl, count) {
+  const field = new ParticleField(data, count);
+  field.reach = reach();
+  if (mode === 'lower' && lvl !== 'surface') field.top = 60;
+  return { field, mode, level: lvl };
+}
 let buildSeq = 0, wantMs = null;                       // the time on the clock, kept through level, range and run changes
 function setClock() {
   const pf = primary();
@@ -741,7 +755,7 @@ async function rebuildLayers() {
   if (primary()) wantMs = playheadMs();
   const seq = ++buildSeq;                             // a newer tap wins; an older answer arriving late is dropped
   clearFx();
-  const asks = compare ? [['surface', 'lower'], [upperLevel, 'upper']] : [[level, 'speed']];
+  const asks = compare ? [[lowerLevel, 'lower'], [upperLevel, 'upper']] : [[level, 'speed']];
   const slow = setTimeout(() => {
     if (seq === buildSeq) rgNotices.set('gfs', { kind: 'info', text: `Still loading GFS ${asks.map(a => lvlLabel(a[0])).join(' and ')}…` });
   }, 4000);
@@ -1040,30 +1054,54 @@ function buildLevelButtons() {
   });
 }
 function onLevelClick(v) {
-  if (compare) {
-    if (v === 'surface') { compare = false; level = 'surface'; syncCompareBtn(); }  // surface exits compare
-    else upperLevel = v;                                                            // else pick upper
-  } else {
-    level = v;
-  }
+  if (!compare) level = v;
+  else if (v === lowerLevel) { compare = false; level = v; }                       // tapping the cool one goes back to just that level
+  else setPair(lowerLevel, v);
+  syncCompareBtn();
   rebuildLayers();
+}
+// Whatever two are picked, the lower one in the sky is the lower one here.
+function setPair(a, b) {
+  const [lo, up] = STACK.indexOf(a) <= STACK.indexOf(b) ? [a, b] : [b, a];
+  lowerLevel = lo; upperLevel = up;
 }
 function markActiveLevel() {
   const active = compare ? upperLevel : level;
   document.querySelectorAll('.lvl').forEach(b => {
     b.classList.toggle('on', b.dataset.level === active);
-    b.classList.toggle('lower', compare && b.dataset.level === 'surface');   // mark the fixed lower
+    b.classList.toggle('lower', compare && b.dataset.level === lowerLevel);
   });
 }
-function toggleCompare() {
-  compare = !compare;
-  if (compare && upperLevel === 'surface') upperLevel = '250hPa';
-  syncCompareBtn();
-  rebuildLayers();
+// The Compare menu: off, and any two levels.
+function buildCompareMenu() {
+  const pop = document.createElement('div');
+  pop.className = 'panel layers-pop compare-pop'; pop.id = 'comparePop'; pop.hidden = true;
+  const list = (name) => STACK.map((l) => `<label class="lp-opt"><input type="radio" name="${name}" value="${l}"><span>${l === 'surface' ? 'Surface' : l.replace('hPa', ' mb')}</span><span class="lp-ft">${USUAL_FT[l]}</span></label>`).join('');
+  pop.innerHTML = `<label class="lp-opt"><input type="checkbox" id="cmpOn"><span>Compare two levels</span></label>` +
+    `<div class="cmp-cols"><div><div class="lp-h cool">Under</div>${list('cmpLo')}</div><div><div class="lp-h warm">Over</div>${list('cmpUp')}</div></div>`;
+  document.getElementById('stage').appendChild(pop);
+  pop.addEventListener('click', (e) => e.stopPropagation());
+  document.addEventListener('click', () => { pop.hidden = true; });
+  document.getElementById('cmpOn').onchange = (e) => { compare = e.target.checked; syncCompareBtn(); rebuildLayers(); };
+  pop.querySelectorAll('input[type=radio]').forEach((r) => {
+    r.onchange = () => {
+      const lo = r.name === 'cmpLo' ? r.value : lowerLevel, up = r.name === 'cmpUp' ? r.value : upperLevel;
+      if (lo === up) { const i = STACK.indexOf(lo), o = r.name === 'cmpLo' ? Math.min(STACK.length - 1, i + 1) : Math.max(0, i - 1); setPair(lo, STACK[o === i ? (i ? i - 1 : 1) : o]); }
+      else setPair(lo, up);
+      compare = true;
+      syncCompareBtn(); rebuildLayers();
+    };
+  });
+  document.getElementById('compareBtn').onclick = (e) => { e.stopPropagation(); document.getElementById('layersPop').hidden = true; pop.hidden = !pop.hidden; syncCompareBtn(); };
 }
+const USUAL_FT = { surface: 'ground', '925hPa': '2,500 ft', '850hPa': '5,000 ft', '700hPa': '10,000 ft', '500hPa': '18,000 ft', '300hPa': '30,000 ft', '250hPa': '34,000 ft' };
 function syncCompareBtn() {
-  const slim = window.matchMedia && matchMedia('(max-width: 640px), (max-height: 520px)').matches;
-  document.getElementById('compareBtn').textContent = compare ? (slim ? '⇅ sfc/' + shortLvl(upperLevel) : '⇅ Compare: sfc vs ' + shortLvl(upperLevel)) : slim ? '⇅ Compare' : '⇅ Compare: off';
+  const slim = window.matchMedia && matchMedia('(max-width: 640px), (max-height: 520px)').matches, pair = `${shortLvl(lowerLevel)}/${shortLvl(upperLevel)}`;
+  document.getElementById('compareBtn').textContent = compare ? (slim ? '⇅ ' + pair : `⇅ Compare: ${shortLvl(lowerLevel)} and ${shortLvl(upperLevel)}`) : slim ? '⇅ Compare' : '⇅ Compare: off';
+  const on = document.getElementById('cmpOn'); if (!on) return;
+  on.checked = compare;
+  document.querySelectorAll('input[name=cmpLo]').forEach((r) => { r.checked = r.value === lowerLevel; });
+  document.querySelectorAll('input[name=cmpUp]').forEach((r) => { r.checked = r.value === upperLevel; });
 }
 const shortLvl = (l) => l === 'surface' ? 'sfc' : l.replace('hPa', '');
 // UI shows pressure levels in MB (millibars — what US weather charts use); the level KEYS stay
@@ -1089,7 +1127,7 @@ function buildLayersMenu() {
       `<label class="lp-opt"><input type="checkbox" id="gpuChk"><span>GPU wind (HD)</span><span class="lp-tag">beta</span></label>` : '');
   pop.insertAdjacentHTML('beforeend', '<div class="lp-h">This copy</div><label class="lp-opt"><input type="checkbox" id="touchChk"><span>Show touches</span></label><div class="lp-dev" id="devLine"></div>');
   document.getElementById('stage').appendChild(pop);
-  btn.onclick = (e) => { e.stopPropagation(); pop.hidden = !pop.hidden; };
+  btn.onclick = (e) => { e.stopPropagation(); document.getElementById('comparePop').hidden = true; pop.hidden = !pop.hidden; };
   pop.addEventListener('click', (e) => e.stopPropagation());
   document.addEventListener('click', () => { pop.hidden = true; });
   pop.querySelectorAll('input[name=ovbase]').forEach(r => { r.onchange = () => setOverlay(r.value); });
@@ -1154,7 +1192,6 @@ function cycleWind() {
 function cycleExpand() {
   rangeHours = EXPAND[(EXPAND.indexOf(rangeHours) + 1) % EXPAND.length];
   document.getElementById('expandBtn').textContent = rangeHours + 'h';
-  for (const k in profileFields) delete profileFields[k];   // fhours changed → reload profile levels
   capeField = null; capeTried = null;                       // and the lazy CAPE surface field
   rebuildLayers();
 }
@@ -1316,8 +1353,8 @@ function wirePointer() {
   fxCanvas.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     spin = null;
-    const pop = document.getElementById('layersPop');
-    if (pop && !pop.hidden) { pop.hidden = true; owners.set(e.pointerId, 'menu'); return; }   // a touch that closes the menu does only that
+    const open = [...document.querySelectorAll('.layers-pop')].filter((m) => !m.hidden);
+    if (open.length) { for (const m of open) m.hidden = true; owners.set(e.pointerId, 'menu'); return; }   // a touch that closes a menu does only that
     if (owners.get(e.pointerId) === 'menu') return;
     try { fxCanvas.setPointerCapture(e.pointerId); } catch (_) { /* a made-up pointer, in tests */ }
     live.set(e.pointerId, at(e));
@@ -1451,11 +1488,11 @@ function readGeo(geo) {
     const sh = Math.hypot(su, sv);
     sum = `<b>${mphFrom(lo)}</b> under <b>${mphFrom(up)}</b> <span class="dim">shear ${msToMph(sh).toFixed(0)}</span>`;
     body =
-      `<div class="ro-h">${loc} · surface vs ${lvlLabel(layers[1].level)}</div>` +
+      `<div class="ro-h">${loc} · ${lvlLabel(layers[0].level)} and ${lvlLabel(layers[1].level)}</div>` +
       cityLine(geo.lon, geo.lat) +
-      row('surface', lo, 'rgba(120,190,255,.95)', 'lower') +
+      row(lvlLabel(layers[0].level), lo, 'rgba(120,190,255,.95)', 'lower') +
       row(lvlLabel(layers[1].level), up, 'rgba(255,200,110,.98)', 'upper') +
-      `<div class="ro-row shear"><span>shear</span><b>${msToMph(sh).toFixed(0)} mph</b> <span class="dim">${compass(windFrom(su, sv))} · Δ(upper−sfc)</span></div>` +
+      `<div class="ro-row shear"><span>shear</span><b>${msToMph(sh).toFixed(0)} mph</b> <span class="dim">${compass(windFrom(su, sv))} · Δ(upper−lower)</span></div>` +
       `<div class="ro-hint">tap a row to highlight that flow on the globe</div>`;
   } else {
     const w = layers[0].field.sample(geo.lon, geo.lat, ft);
@@ -1472,7 +1509,7 @@ function readGeo(geo) {
       (w.mslp !== undefined ? `<div class="ro-row"><span>pressure</span><b>${hpaToInHg(w.mslp).toFixed(2)} inHg</b>${tendSpan}</div>` : '') +
       `<div class="ro-row"><span>wind</span><b>${msToMph(spd).toFixed(0)} mph</b> <span class="dim"><span class="fr">from </span>${compass(windFrom(w.u, w.v))}</span></div>`;
   }
-  panel.classList.toggle('small', roSmall);
+  panel.classList.toggle('small', roSmall); panel.classList.toggle('hodo-on', !roSmall && colView === 'hodo');
   panel.innerHTML =
     `<div class="ro-bar"><button class="ro-sum" aria-expanded="${!roSmall}" aria-label="${roSmall ? 'Show everything' : 'Shrink'}"><span class="ro-line">${sum}</span><span class="ro-chev">${roSmall ? '▴' : '▾'}</span></button>` +
     `<button class="ro-x" aria-label="Close">✕</button></div>` +
@@ -1482,12 +1519,12 @@ function readGeo(geo) {
   applyHighlightClasses();
   if (lastClickLon !== geo.lon || lastClickLat !== geo.lat) isoDirty = true;          // the ring moves to the new spot
   lastClickLon = geo.lon; lastClickLat = geo.lat; roFt = ft; roAt = performance.now();
-  if (roSmall) return;                                    // the bar doesn't need the other three levels, so it doesn't load them
-  // Vertical profile (surface→250 hPa) at the point. Loads what's missing once, then fills the slot;
-  // the guard drops the answer if another point was picked meanwhile.
-  const fill = () => { const slot = document.getElementById('vpSlot'); if (slot) slot.innerHTML = profilePanel(geo.lon, geo.lat); };
-  if (ALL_LEVELS.every((lv) => profileFields[lv] && sameRun(profileFields[lv], primary()))) { fill(); panel.scrollTop = was; return; }
-  ensureProfileFields().then(() => { if (lastClickLon === geo.lon && lastClickLat === geo.lat) fill(); });
+  if (roSmall) return;                                    // the bar doesn't need the rest of the column, so it doesn't load it
+  const fill = () => { const slot = document.getElementById('vpSlot'); if (slot) slot.innerHTML = columnPanel(geo.lon, geo.lat); };
+  const need = columnNeeds();
+  if (need.every((k) => columns.get(k) && columns.get(k).frame)) { fill(); panel.scrollTop = was; return; }
+  fill();
+  loadColumns(need).then(() => { if (lastClickLon === geo.lon && lastClickLat === geo.lat && !roSmall) fill(); });
 }
 // A ring where the point is.
 function drawPin() {
@@ -1499,55 +1536,124 @@ function drawPin() {
   }
   isoCtx.beginPath(); isoCtx.arc(q.x, q.y, 2, 0, 2 * Math.PI); isoCtx.fillStyle = 'rgba(255,255,255,.96)'; isoCtx.fill();
 }
-// Loads whatever levels are missing or from another run. A level that doesn't come in keeps
-// its reason, and its row in the profile says so.
-const profileWhy = {};        // level -> why it isn't there
-async function ensureProfileFields() {
-  await Promise.all(ALL_LEVELS.map(async (lv) => {
-    const main = primary();
-    if (profileFields[lv] && sameRun(profileFields[lv], main)) return;
-    delete profileFields[lv]; delete profileWhy[lv];
-    const onGlobe = layers.find(L => L.level === lv);
-    if (onGlobe) { profileFields[lv] = onGlobe.field; return; }
-    try {
-      const got = new ParticleField(await fetchField(lv), 1);
-      if (sameRun(got, main)) profileFields[lv] = got;
-      else profileWhy[lv] = { short: 'different run', long: `${lvlLabel(lv)} is the ${runLabel(got.cycleISO)}, so it isn't lined up.` };
-    } catch (e) { profileWhy[lv] = { short: 'not fetching', long: e.message }; }
+// The column of air at a point: every level's wind, temperature and real height, from one small file
+// per 3 forecast hours. Only the two around the playhead are loaded.
+const columns = new Map();                                // 'run:hour' -> { frame } | { why } | { busy }
+const runOf = () => { const pf = primary(); return pf && pf.cycleISO ? pf.cycleISO.replace(/\D/g, '').slice(0, 10) : ''; };
+function columnNeeds() {
+  const pf = primary(); if (!pf) return [];
+  const h = ftToFhour(pf, ft), a = Math.min(48, Math.floor(h / 3 + 1e-6) * 3), b = Math.min(48, a + 3), run = runOf();
+  return (h - a < 1e-3 ? [a] : [a, b]).concat(0).filter((x, i, l) => l.indexOf(x) === i).map((x) => `${run}:${x}`);   // hour 0 carries the ground's height
+}
+async function loadColumns(need) {
+  await Promise.all(need.map(async (k) => {
+    const have = columns.get(k);
+    if (have && (have.frame || have.busy)) return have.busy;
+    const [run, h] = k.split(':');
+    const e = {}; columns.set(k, e);
+    e.busy = RG_API.column(run, Number(h)).then((frame) => { e.frame = frame; }, (x) => { e.why = x.message; }).finally(() => { e.busy = null; });
+    await e.busy;
+    for (const old of columns.keys()) { if (columns.size <= 8) break; if (!need.includes(old) && !old.endsWith(':0')) columns.delete(old); }
   }));
 }
 const mToFt = (m) => m * 3.28084;
-const feet = (ft) => (Math.round(ft / 10) * 10).toLocaleString('en-US') + ' ft';
-function profilePanel(lon, lat) {
-  const order = [['250hPa', '250 mb'], ['500hPa', '500 mb'], ['850hPa', '850 mb'], ['surface', 'ground']];
-  const colors = { '250hPa': 'rgba(255,200,110,.98)', '500hPa': 'rgba(200,230,160,.95)', '850hPa': 'rgba(160,210,255,.95)', surface: 'rgba(120,190,255,.95)' };
-  const usual = { '250hPa': 34000, '500hPa': 18300, '850hPa': 4800, surface: 0 };
-  const sfc = profileFields.surface, ground = sfc ? mToFt(Math.max(0, sfc.sample(lon, lat, ft).elev || 0)) : 0;
-  const known = !!(sfc && sfc.frames[0].elev);
-  const TOP = 40000, H = 176, y = (f) => 170 - f / TOP * 152;
-  let g = '', why = '', rows = [];
+const feet = (x) => (Math.round(x / 10) * 10).toLocaleString('en-US') + ' ft';
+const COL = [['200', 'rgba(255,150,120,.98)'], ['250', 'rgba(255,200,110,.98)'], ['300', 'rgba(245,215,130,.98)'], ['400', 'rgba(225,225,150,.98)'], ['500', 'rgba(200,230,160,.98)'], ['700', 'rgba(165,225,195,.98)'], ['850', 'rgba(160,210,255,.98)'], ['925', 'rgba(135,190,250,.98)'], ['sfc', 'rgba(110,170,245,.98)']];
+// Rows top to bottom: { key, lab, color, at (feet), u, v, mph, from, t, under }. null while it's loading; a string when it can't.
+function columnAt(lon, lat) {
+  const pf = primary(); if (!pf) return null;
+  const need = columnNeeds(), run = runOf(), got = need.map((k) => columns.get(k));
+  const why = got.find((g) => g && g.why); if (why) return why.why;
+  if (got.some((g) => !g || !g.frame)) return null;
+  const h = ftToFhour(pf, ft), a = Math.min(48, Math.floor(h / 3 + 1e-6) * 3), A = columns.get(`${run}:${a}`).frame, e = columns.get(`${run}:${Math.min(48, a + 3)}`);
+  const B = h - a < 1e-3 || !e || !e.frame ? A : e.frame, t = B === A ? 0 : (h - a) / 3, G = columns.get(`${run}:0`).frame;
+  const L = ((lon % 360) + 360) % 360, x0 = Math.floor(L), x1 = (x0 + 1) % 360, fx = L - x0, yy = 90 - lat, y0 = Math.min(179, Math.floor(yy)), fy = yy - y0;
+  const one = (p) => { const r0 = y0 * 360, r1 = r0 + 360; return (p[r0 + x0] * (1 - fx) + p[r0 + x1] * fx) * (1 - fy) + (p[r1 + x0] * (1 - fx) + p[r1 + x1] * fx) * fy; };
+  const val = (k) => one(A[k]) * (1 - t) + one(B[k]) * t;
+  const ground = G['e:sfc'] ? Math.max(0, mToFt(one(G['e:sfc']))) : 0;
+  return COL.map(([key, color]) => {
+    let u = val('u:' + key), v = val('v:' + key), tc = val('t:' + key);
+    const shown = layers.find((x) => x.level === (key === 'sfc' ? 'surface' : key + 'hPa'));
+    if (shown) { const w = shown.field.sample(lon, lat, ft); u = w.u; v = w.v; if (w.t !== undefined) tc = w.t; }      // what's on the globe and what's in the chart are one number
+    const at = key === 'sfc' ? ground : mToFt(val('h:' + key));
+    return { key, color, lab: key === 'sfc' ? 'ground' : key + ' mb', at, u, v, t: tc, mph: msToMph(Math.hypot(u, v)), from: windFrom(u, v), under: key !== 'sfc' && at < ground - 30, ground };
+  });
+}
+let colView = 'height', pair = ['sfc', '500'];
+try { colView = localStorage.getItem('rgmeteo-column') === 'hodo' ? 'hodo' : 'height'; } catch (_) { /* private window */ }
+function columnPanel(lon, lat) {
+  const rows = columnAt(lon, lat);
+  const tabs = `<div class="vp-tabs"><button class="vp-tab${colView === 'height' ? ' on' : ''}" data-col="height">Wind by height</button><button class="vp-tab${colView === 'hodo' ? ' on' : ''}" data-col="hodo">Hodograph</button></div>`;
+  if (rows === null) return `<div class="vp">${tabs}<div class="ro-note">Loading the column…</div></div>`;
+  if (typeof rows === 'string') return `<div class="vp">${tabs}<div class="vp-miss">The column isn't fetching. ${esc(rows)} <button class="ctl" data-col="again">Try again</button></div></div>`;
+  return `<div class="vp">${tabs}${colView === 'hodo' ? hodograph(rows) : heightChart(rows)}</div>`;
+}
+// Drawn to scale: up the side is feet above sea level, and each level sits where it really is here,
+// right now. A level that's under the ground here isn't real air, so it's marked and gets no wind.
+function heightChart(rows) {
+  const TOP = 42000, H = 206, y = (x) => 198 - x / TOP * 186, ground = rows[0].ground;
+  let g = '';
   for (let k = 0; k <= 40; k += 10) g += `<line x1="34" x2="318" y1="${y(k * 1000)}" y2="${y(k * 1000)}" class="vp-grid"/><text x="30" y="${y(k * 1000) + 3}" class="vp-ax" text-anchor="end">${k ? k + 'k' : '0'}</text>`;
-  if (known && ground > 250) g += `<rect x="34" width="284" y="${y(ground).toFixed(1)}" height="${(y(0) - y(ground)).toFixed(1)}" class="vp-dirt"/>`;
-  for (const [lv, lab] of order) {
-    const pf = profileFields[lv];
-    if (!pf) { const w = profileWhy[lv] || {}; why = why || w.long || ''; rows.push({ lab, at: usual[lv], off: w.short || 'not fetching', lv }); continue; }
-    const w = pf.sample(lon, lat, ft), at = lv === 'surface' ? ground : w.hgt !== undefined ? mToFt(w.hgt) : usual[lv];
-    if (lv !== 'surface' && known && w.hgt !== undefined && at < ground - 30) { rows.push({ lab, at, off: 'below the ground here', lv }); continue; }
-    rows.push({ lab, at, lv, mph: msToMph(Math.hypot(w.u, w.v)), from: windFrom(w.u, w.v), t: w.t, real: lv === 'surface' ? known : w.hgt !== undefined });
-  }
+  if (ground > 250) g += `<rect x="34" width="284" y="${y(ground).toFixed(1)}" height="${(y(0) - y(ground)).toFixed(1)}" class="vp-dirt"/>`;
   let floor = H;                                            // keep the words from landing on each other; the dot stays at its true height
-  for (const r of rows.slice().reverse()) { r.ty = Math.min(y(r.at) - 4, floor - 1); floor = r.ty - 14; }
+  for (const r of rows.slice().reverse()) { r.ty = Math.min(y(r.at) - 3, floor - 1); floor = r.ty - 12.5; }
   for (const r of rows) {
-    const c = colors[r.lv], yy = y(r.at).toFixed(1);
-    g += `<line x1="34" x2="318" y1="${yy}" y2="${yy}" stroke="${c}" stroke-width="1" opacity=".45"/><circle cx="42" cy="${yy}" r="3.4" fill="${c}"/>`;
-    g += `<text x="52" y="${r.ty.toFixed(1)}" class="vp-t"><tspan class="vp-b">${r.lab}</tspan>${r.off ? '' : `<tspan class="vp-d" dx="5">${r.lv === 'surface' && !r.real ? '' : (r.real ? '' : 'about ') + feet(r.at)}</tspan>`}</text>`;
-    if (r.off) { g += `<text x="318" y="${r.ty.toFixed(1)}" class="vp-t vp-off" text-anchor="end">${esc(r.off)}</text>`; continue; }
-    const len = Math.max(6, Math.min(20, 5 + r.mph * 0.14)), my = r.ty - 4;
-    g += `<g transform="translate(178 ${my.toFixed(1)}) rotate(${((r.from + 180) % 360).toFixed(0)})" stroke="${c}" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M0 ${len / 2} V${-len / 2} M-3 ${-len / 2 + 4} L0 ${-len / 2} L3 ${-len / 2 + 4}"/></g>`;
-    g += `<text x="196" y="${r.ty.toFixed(1)}" class="vp-t"><tspan class="vp-b">${r.mph.toFixed(0)}</tspan><tspan class="vp-d" dx="4">mph ${compass(r.from)}</tspan></text>`;
-    if (r.t !== undefined) g += `<text x="318" y="${r.ty.toFixed(1)}" class="vp-t vp-d" text-anchor="end">${cToF(r.t).toFixed(0)}°F</text>`;
+    const yy = y(r.at).toFixed(1), ty = r.ty.toFixed(1);
+    g += `<line x1="38" x2="318" y1="${yy}" y2="${yy}" stroke="${r.color}" stroke-width="1" opacity=".4"/><circle cx="42" cy="${yy}" r="3.2" fill="${r.color}"/>`;
+    g += `<text x="52" y="${ty}" class="vp-t"><tspan class="vp-b">${r.lab}</tspan><tspan class="vp-d" dx="5">${r.under ? '' : feet(r.at)}</tspan></text>`;
+    if (r.under) { g += `<text x="318" y="${ty}" class="vp-t vp-off" text-anchor="end">below the ground here</text>`; continue; }
+    const len = Math.max(6, Math.min(18, 5 + r.mph * 0.12));
+    g += `<g transform="translate(180 ${(r.ty - 4).toFixed(1)}) rotate(${((r.from + 180) % 360).toFixed(0)})" stroke="${r.color}" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M0 ${len / 2} V${-len / 2} M-3 ${-len / 2 + 4} L0 ${-len / 2} L3 ${-len / 2 + 4}"/></g>`;
+    g += `<text x="198" y="${ty}" class="vp-t"><tspan class="vp-b">${r.mph.toFixed(0)}</tspan><tspan class="vp-d" dx="4">mph ${compass(r.from)}</tspan></text><text x="318" y="${ty}" class="vp-t vp-d" text-anchor="end">${cToF(r.t).toFixed(0)}°F</text>`;
   }
-  return `<div class="vp"><div class="vp-h">wind with height — feet above sea level</div><svg class="vp-svg" viewBox="0 0 322 ${H}" role="img" aria-label="Wind at each pressure level, drawn at its real height">${g}</svg>${why ? `<div class="ro-note">${esc(why)}</div>` : ''}</div>`;
+  return `<div class="vp-h">feet above sea level</div><svg class="vp-svg" viewBox="0 0 322 ${H}" role="img" aria-label="Wind at each pressure level, drawn at its real height">${g}</svg>`;
+}
+// The hodograph: every level's wind from the middle of one circle, pointing the way the air is going,
+// joined bottom to top. The line between two dots is the shear between those two levels.
+function hodograph(rows) {
+  const live = rows.filter((r) => !r.under).reverse();      // bottom to top
+  if (!live.some((r) => r.key === pair[0])) pair[0] = live[0].key;
+  if (!live.some((r) => r.key === pair[1]) || pair[0] === pair[1]) pair[1] = live.find((r) => r.key !== pair[0] && r.key === '500') ? '500' : live[live.length - 1].key;
+  // Sized to the wind that's there: the middle of the circles and every dot, with a little room.
+  const px = live.map((r) => msToMph(r.u)), py = live.map((r) => msToMph(r.v)), lo = (l) => Math.min(0, ...l), hi = (l) => Math.max(0, ...l);
+  const span = Math.max(24, hi(px) - lo(px), hi(py) - lo(py)) * 1.3, S = 300, k = S / span, mx = (hi(px) + lo(px)) / 2, my = (hi(py) + lo(py)) / 2;
+  const X0 = S / 2 - mx * k, Y0 = S / 2 + my * k, X = (r) => X0 + msToMph(r.u) * k, Y = (r) => Y0 - msToMph(r.v) * k;
+  const step = [5, 10, 20, 25, 50].find((x) => span / x <= 7) || 100;
+  let g = `<line x1="${X0.toFixed(1)}" x2="${X0.toFixed(1)}" y1="0" y2="${S}" class="vp-grid"/><line x1="0" x2="${S}" y1="${Y0.toFixed(1)}" y2="${Y0.toFixed(1)}" class="vp-grid"/>`;
+  const room = [['E', S - X0, 1, 0], ['W', X0, -1, 0], ['N', Y0, 0, -1], ['S', S - Y0, 0, 1]].sort((p, q) => q[1] - p[1])[0];   // ring numbers go along the longest arm
+  for (let i = 1; i * step * k < S * 1.2; i++) {
+    const r = i * step * k;
+    g += `<circle cx="${X0.toFixed(1)}" cy="${Y0.toFixed(1)}" r="${r.toFixed(1)}" fill="none" class="vp-grid"/>`;
+    if (r < room[1] - 14) g += `<text x="${(X0 + room[2] * r + (room[2] ? -2 : 4)).toFixed(1)}" y="${(Y0 + room[3] * r + (room[2] ? 11 : 4)).toFixed(1)}" class="vp-ax" text-anchor="${room[2] ? 'end' : 'start'}">${i * step}</text>`;
+  }
+  if (Y0 > 20) g += `<text x="${X0.toFixed(1)}" y="10" class="vp-ax" text-anchor="middle">N</text>`;
+  if (S - Y0 > 20) g += `<text x="${X0.toFixed(1)}" y="${S - 3}" class="vp-ax" text-anchor="middle">S</text>`;
+  if (S - X0 > 20) g += `<text x="${S - 3}" y="${(Y0 - 4).toFixed(1)}" class="vp-ax" text-anchor="end">E</text>`;
+  if (X0 > 20) g += `<text x="3" y="${(Y0 - 4).toFixed(1)}" class="vp-ax">W</text>`;
+  g += `<polyline points="${live.map((r) => X(r).toFixed(1) + ',' + Y(r).toFixed(1)).join(' ')}" fill="none" stroke="rgba(160,190,210,.55)" stroke-width="1.5"/>`;
+  const a = live.find((r) => r.key === pair[0]), b = live.find((r) => r.key === pair[1]);
+  g += `<line x1="${X(a).toFixed(1)}" y1="${Y(a).toFixed(1)}" x2="${X(b).toFixed(1)}" y2="${Y(b).toFixed(1)}" stroke="var(--jet)" stroke-width="2.4" stroke-dasharray="5 4"/>`;
+  // Labels: the first free spot around each dot, with a thin line back to it when it had to move out.
+  const put = live.map((r) => [X(r) - 7, Y(r) - 7, X(r) + 7, Y(r) + 7]), hits = (q) => put.some((p) => q[0] < p[2] && q[2] > p[0] && q[1] < p[3] && q[3] > p[1]);
+  for (const r of live) {
+    const x = X(r), y = Y(r), on = r === a || r === b, word = r.key === 'sfc' ? 'ground' : r.key, w = word.length * 6.4 + 2;
+    let best = null;
+    for (const d of [13, 22, 32, 44, 58]) {
+      for (let n = 0; n < 12 && !best; n++) {
+        const t = (n % 2 ? -1 : 1) * Math.ceil(n / 2) * Math.PI / 6, lx = x + Math.cos(t) * d + (Math.cos(t) < -0.3 ? -w : Math.cos(t) > 0.3 ? 0 : -w / 2), ly = y + Math.sin(t) * d + 4, q = [lx - 1, ly - 10, lx + w, ly + 3];
+        if (q[0] > 1 && q[2] < S - 1 && q[1] > 1 && q[3] < S - 1 && !hits(q)) best = { lx, ly, d, q };
+      }
+      if (best) break;
+    }
+    if (!best) best = { lx: x + 9, ly: y + 4, d: 0, q: [x + 8, y - 6, x + 9 + w, y + 7] };
+    put.push(best.q);
+    if (best.d > 20) g += `<line x1="${x.toFixed(1)}" y1="${y.toFixed(1)}" x2="${(best.lx + w / 2).toFixed(1)}" y2="${(best.ly - 4).toFixed(1)}" stroke="${r.color}" stroke-width=".7" opacity=".5"/>`;
+    g += `<g class="hodo-dot" data-key="${r.key}" role="button" tabindex="0" aria-label="${r.lab}, ${r.mph.toFixed(0)} miles an hour"><circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="15" fill="transparent"/><circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${on ? 6 : 4}" fill="${r.color}" stroke="${on ? '#fff' : 'rgba(4,10,16,.8)'}" stroke-width="${on ? 2 : 1}"/><text x="${best.lx.toFixed(1)}" y="${best.ly.toFixed(1)}" class="vp-t${on ? ' vp-b' : ''}">${word}</text></g>`;
+  }
+  const su = b.u - a.u, sv = b.v - a.v, sh = msToMph(Math.hypot(su, sv)), deep = Math.abs(b.at - a.at);
+  const name = (r) => `<b style="color:${r.color}">${r.lab}</b> <span class="dim">${feet(r.at)}, ${r.mph.toFixed(0)} mph ${compass(r.from)}</span>`;
+  return `<div class="hodo-say"><div>${name(a)}</div><div>${name(b)}</div><div class="hodo-sh">shear <b>${sh.toFixed(0)} mph</b> <span class="dim">from ${compass(windFrom(su, sv))}, across ${feet(deep)}</span></div></div>` +
+    `<svg class="vp-svg hodo" viewBox="0 0 ${S} ${S}" role="img" aria-label="Hodograph: the wind at every level from one point">${g}</svg><div class="ro-hint">rings are mph, toward where the air is going · tap any dot to change the two levels</div>`;
 }
 function row(label, w, color, mode) {
   const spd = Math.hypot(w.u, w.v);

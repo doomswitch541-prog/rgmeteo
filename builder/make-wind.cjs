@@ -9,11 +9,11 @@ const HOURS = [...new Set([12, 24, 48].flatMap((h) => gfs.fhoursFor(h)))].sort((
   const c = await gfs.latestCycle(), run = c.cycleDate + String(c.cycleHour).padStart(2, '0');
   const dir = path.join(OUT, run);
   fs.mkdirSync(dir, { recursive: true });
-  const jobs = gfs.LEVELS.flatMap((level) => HOURS.map((h) => ({ level, h })));
+  const jobs = gfs.LEVELS.flatMap((level) => HOURS.map((h) => ({ level, h }))).concat(gfs.COLUMN_HOURS.map((h) => ({ level: 'column', h })));
   let bytes = 0;
   const one = async () => {
     for (let j = jobs.shift(); j; j = jobs.shift()) {
-      const frame = await gfs.fetchFrameTwice(c, j.level, j.h);
+      const frame = j.level === 'column' ? await gfs.fetchColumnTwice(c, j.h) : await gfs.fetchFrameTwice(c, j.level, j.h);
       const buf = pack(frame, gfs.outHeader());
       fs.writeFileSync(path.join(dir, `${j.level}_f${String(j.h).padStart(3, '0')}.bin`), buf);
       bytes += buf.length;
@@ -25,7 +25,7 @@ const HOURS = [...new Set([12, 24, 48].flatMap((h) => gfs.fhoursFor(h)))].sort((
   const d = c.cycleDate;
   fs.writeFileSync(path.join(OUT, 'index.json'), JSON.stringify({
     model: 'gfs', run, cycleISO: `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6)}T${String(c.cycleHour).padStart(2, '0')}:00:00Z`,
-    made: new Date().toISOString(), header: gfs.outHeader(), levels: gfs.LEVELS, hours: HOURS,
+    made: new Date().toISOString(), header: gfs.outHeader(), levels: gfs.LEVELS, hours: HOURS, columns: gfs.COLUMN_HOURS,
   }));
   console.log(`${run}z: ${total} files, ${(bytes / 1e6).toFixed(1)} MB`);
 })().catch((e) => { console.error(`Wind didn't come in. ${plainReason(e, 'NOAA')}`); process.exit(1); });
