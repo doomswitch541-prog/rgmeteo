@@ -293,7 +293,7 @@ class GLGlobe {
     this.lon0 += dLonDeg * Math.PI / 180;
     this.lat0 = Math.max(-Math.PI / 2 + 0.01, Math.min(Math.PI / 2 - 0.01, this.lat0 + dLatDeg * Math.PI / 180));
   }
-  setZoom(z) { this.zoom = Math.max(0.6, Math.min(6, z)); }
+  setZoom(z) { this.zoom = z; }
   render() {
     const gl = this.gl, w = this.cv.width, h = this.cv.height;
     const s = GLGlobe.sunDir();

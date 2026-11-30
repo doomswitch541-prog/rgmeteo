@@ -92,7 +92,7 @@ async function boot() {
   if (window.ResizeObserver) new ResizeObserver(refit).observe(document.getElementById('stage'));
   buildLevelButtons();
   buildLayersMenu();
-  bind('compareBtn', 'onclick', toggleCompare);
+  bind('compareBtn', 'onclick', toggleCompare); syncCompareBtn();
   bind('playBtn', 'onclick', togglePlay);
   const pb = document.getElementById('playBtn'); if (pb) pb.textContent = playing ? '❚❚' : '▶';
   bind('speedBtn', 'onclick', cycleLoop);
@@ -106,7 +106,6 @@ async function boot() {
   });
   bind('zoomIn', 'onclick', () => setZoom(zoom * 1.25));
   bind('zoomOut', 'onclick', () => setZoom(zoom / 1.25));
-  fxCanvas.addEventListener('wheel', (e) => { e.preventDefault(); setZoom(zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1)); }, { passive: false });
   wireTimeline();
   wirePointer();
   loadStation();
@@ -546,7 +545,7 @@ function drawPictures() {
   baseCtx.drawImage(_pcv, x0, y0, w, h);
   baseCtx.restore();
 }
-function moved() { if (flowPic) { moving = true; movedAt = performance.now(); } }
+function viewMoved() { if (flowPic) { moving = true; movedAt = performance.now(); } }
 function sizeCanvases() {
   const stage = document.getElementById('stage');
   const dpr = Math.min(window.devicePixelRatio || 1, MAXDPR);
@@ -570,11 +569,12 @@ function sizeCanvases() {
   else globe.resize(W / 2, H / 2, R);
   syncGL();
 }
+const ZOOM_MAX = 10;
 function setZoom(z) {
-  zoom = Math.max(0.6, Math.min(6, z));
+  zoom = Math.max(0.6, Math.min(ZOOM_MAX, z));
   const R = Math.min(W, H) * 0.46 * zoom;
   globe.resize(W / 2, H / 2, R);
-  syncGL(); moved();
+  syncGL(); viewMoved();
   for (const L of layers) L.field.setCount(layerCount());
   updateWindRegion();
   baseDirty = true; isoDirty = true; clearFx();
@@ -662,6 +662,7 @@ function warmup() {
 function loop(ts) {
   if (ts) { if (lastTs) frameAvg += ((ts - lastTs) - frameAvg) * 0.1; lastTs = ts; }
   if (++qTick >= 45) { qTick = 0; adaptQuality(); }
+  glide(ts);
   const pf = primary();
   if (playing && !scrubbing && pf) { ft += BASE_FT * LOOP_MUL[loopIdx]; if (ft > pf.nFrames - 1) ft = 0; }
   if (!glMode && SCALAR[overlay] && pf && pf.nFrames) {
@@ -898,7 +899,8 @@ function toggleCompare() {
   rebuildLayers();
 }
 function syncCompareBtn() {
-  document.getElementById('compareBtn').textContent = compare ? ('⇅ Compare: sfc vs ' + shortLvl(upperLevel)) : '⇅ Compare: off';
+  const slim = window.matchMedia && matchMedia('(max-width: 640px), (max-height: 520px)').matches;
+  document.getElementById('compareBtn').textContent = compare ? (slim ? '⇅ sfc/' + shortLvl(upperLevel) : '⇅ Compare: sfc vs ' + shortLvl(upperLevel)) : slim ? '⇅ Compare' : '⇅ Compare: off';
 }
 const shortLvl = (l) => l === 'surface' ? 'sfc' : l.replace('hPa', '');
 const lvlLabel = (l) => l === 'surface' ? 'Surface' : l.replace('hPa', ' mb');
@@ -1005,7 +1007,8 @@ function renderTicks() {
     html += `<div class="tl-tick ${isMajor ? 'major' : 'minor'}${isDay ? ' day' : ''}" style="left:${x}%"></div>`;
     if (isMajor) {
       const lab = isDay ? inCT(d, { weekday: 'short' }) : inCT(d, { hour: 'numeric', hour12: true }).replace(' ', '').toLowerCase();
-      html += `<div class="tl-lab ${isDay ? 'day' : ''}" style="left:${x}%">${lab}</div>`;
+      const edge = x < 3 ? ' first' : x > 97 ? ' last' : '';
+      html += `<div class="tl-lab ${isDay ? 'day' : ''}${edge}" style="left:${x}%">${lab}</div>`;
     }
   }
   box.innerHTML = html;
@@ -1073,20 +1076,99 @@ function updateLegend() {
   }
 }
 function clearFx() { fxCtx.clearRect(0, 0, W, H); if (useGPU && gpuParticles) gpuParticles.clear(); }
+let spin = null, spinAt = 0;
+function turned() { syncGL(); viewMoved(); updateWindRegion(); clearFx(); baseDirty = true; isoDirty = true; }
+function holdPlace(g, p) {
+  for (let i = 0; i < 2; i++) {
+    const c = globe.invert(p.x, p.y);
+    if (!c) return false;
+    let dLon = g.lon - c.lon; if (dLon > 180) dLon -= 360; else if (dLon < -180) dLon += 360;
+    if (i === 0) globe.rotate(0, clamp(g.lat - c.lat, -12, 12));
+    else globe.rotate(clamp(dLon, -25, 25), 0);
+  }
+  return true;
+}
+function glide(ts) {
+  if (!spin || !ts) return;
+  const dt = Math.min(50, ts - spinAt); spinAt = ts;
+  globe.rotate(spin.x * dt, spin.y * dt);
+  const k = Math.exp(-dt / 150); spin.x *= k; spin.y *= k;
+  turned();
+  if (Math.hypot(spin.x, spin.y) * globe.R * D2R < 0.012) spin = null;
+}
 function wirePointer() {
-  let down = false, moved = false, lx = 0, ly = 0;
-  fxCanvas.addEventListener('pointerdown', e => { down = true; moved = false; lx = e.offsetX; ly = e.offsetY; });
-  window.addEventListener('pointermove', e => {
-    if (!down) return;
-    const dx = e.offsetX - lx, dy = e.offsetY - ly;
-    if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
-    const k = 0.3 / zoom;
-    globe.rotate(-dx * k, dy * k);
-    syncGL(); moved();
-    updateWindRegion();
-    lx = e.offsetX; ly = e.offsetY; clearFx(); baseDirty = true; isoDirty = true;
+  const live = new Map(), calm = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let grab = null, start = null, far = false, pinch = null, lastMove = null, speed = null, tapAt = 0, tapP = null, tapTimer = 0;
+  const at = (e) => { const r = fxCanvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  const two = () => { const [a, b] = [...live.values()]; return { d: Math.max(10, Math.hypot(a.x - b.x, a.y - b.y)), m: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } }; };
+  const take = (p) => { grab = globe.invert(p.x, p.y); start = p; lastMove = { p, t: performance.now(), lon: globe.lon0, lat: globe.lat0 }; speed = null; };
+  fxCanvas.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    spin = null;
+    try { fxCanvas.setPointerCapture(e.pointerId); } catch (_) {  }
+    live.set(e.pointerId, at(e));
+    if (live.size === 1) { far = false; take(at(e)); }
+    else if (live.size === 2) { const t = two(); far = true; pinch = { d: t.d, z: zoom, g: globe.invert(t.m.x, t.m.y) }; }
   });
-  fxCanvas.addEventListener('pointerup', e => { down = false; if (!moved) readAt(e.offsetX, e.offsetY); });
+  fxCanvas.addEventListener('pointermove', (e) => {
+    if (!live.has(e.pointerId)) return;
+    const p = at(e); live.set(e.pointerId, p);
+    if (live.size >= 2 && pinch) {
+      const t = two();
+      setZoom(pinch.z * t.d / pinch.d);
+      if (pinch.g) holdPlace(pinch.g, t.m);
+      turned();
+      return;
+    }
+    if (!far && Math.hypot(p.x - start.x, p.y - start.y) < (e.pointerType === 'mouse' ? 3 : 8)) return;
+    far = true;
+    const prev = lastMove;
+    if (!(grab && holdPlace(grab, p))) {
+      globe.rotate(-(p.x - prev.p.x) / globe.R * R2D, (p.y - prev.p.y) / globe.R * R2D);
+      grab = null;
+    }
+    const now = performance.now(), dt = Math.max(1, now - prev.t);
+    let dl = globe.lon0 - prev.lon; if (dl > 180) dl -= 360; else if (dl < -180) dl += 360;
+    const v = { x: dl / dt, y: (globe.lat0 - prev.lat) / dt };
+    speed = speed ? { x: speed.x * 0.6 + v.x * 0.4, y: speed.y * 0.6 + v.y * 0.4 } : v;
+    lastMove = { p, t: now, lon: globe.lon0, lat: globe.lat0 };
+    turned();
+  });
+  const letGo = (e, real) => {
+    if (!live.delete(e.pointerId)) return;
+    pinch = null;
+    if (live.size === 1) { take([...live.values()][0]); far = true; return; }
+    if (live.size) return;
+    const p = at(e);
+    if (far) {
+      if (real && speed && !calm && performance.now() - lastMove.t < 80 && Math.hypot(speed.x, speed.y) * globe.R * D2R > 0.15) {
+        const px = Math.hypot(speed.x, speed.y) * globe.R * D2R, cap = Math.min(1, 0.9 / px);
+        spin = { x: speed.x * cap, y: speed.y * cap }; spinAt = lastTs || performance.now();
+      }
+      return;
+    }
+    if (!real) return;
+    clearTimeout(tapTimer);
+    const now = performance.now();
+    if (now - tapAt < 320 && tapP && Math.hypot(p.x - tapP.x, p.y - tapP.y) < 34) {
+      tapAt = 0;
+      const g = globe.invert(p.x, p.y);
+      setZoom(zoom * 1.8); if (g) holdPlace(g, p); turned();
+      return;
+    }
+    tapAt = now; tapP = p;
+    if (e.pointerType === 'mouse') readAt(p.x, p.y);
+    else tapTimer = setTimeout(() => readAt(p.x, p.y), 330);
+  };
+  fxCanvas.addEventListener('pointerup', (e) => letGo(e, true));
+  fxCanvas.addEventListener('pointercancel', (e) => letGo(e, false));
+  fxCanvas.addEventListener('wheel', (e) => {
+    e.preventDefault(); spin = null;
+    const p = at(e), g = globe.invert(p.x, p.y);
+    setZoom(zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1));
+    if (g) holdPlace(g, p);
+    turned();
+  }, { passive: false });
 }
 const windFrom = (u, v) => (270 - Math.atan2(v, u) * R2D + 360) % 360;
 const cToF = (c) => c * 9 / 5 + 32;
