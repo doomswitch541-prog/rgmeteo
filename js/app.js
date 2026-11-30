@@ -634,7 +634,7 @@ function openPictures(v) {
   if (!pics[v]) pics[v] = new PictureLayer(v, picSize(), glMode ? 5 : 3);
   pics[v].refresh().then(updateLegend);
 }
-let picEmptyAt = 0;
+let picEmptyAt = 0, picAhead = false;                  // picAhead = the radar on screen is the forecast
 function syncPictures() {
   const say = PIC_SAY[overlay];
   if (!say) {
@@ -643,7 +643,8 @@ function syncPictures() {
     return;
   }
   const p = pics[overlay], tMs = playheadMs();
-  const win = p.window(), inside = win && tMs >= win.t0 - 10 * 60e3 && tMs <= win.t1 + 25 * 60e3;
+  const win = p.window(), inside = win && tMs >= win.t0 - 10 * 60e3 && tMs <= win.t1 + 25 * 60e3, ahead = !!inside && p.isAhead(tMs);
+  if (ahead !== picAhead) { picAhead = ahead; updateLegend(); }
   if (!document.hidden) p.tick(inside ? tMs : null);
   const at = inside ? p.at(tMs) : {};
   if (glGlobe) {
@@ -669,6 +670,7 @@ function picNotice(say, p, win, inside, slow, at) {
   const bad = [], info = [];
   if (p.err) bad.push(`${say.name} ${say.isnt} fetching. ${p.err}`);
   else for (const m of p.notFetching) {
+    if (m.slot === 'ahead') { bad.push(`${m.source} isn't fetching, so radar stops at the newest scan. ${m.reason}`); continue; }
     const other = p.slots[m.slot === 'region' ? 'world' : 'region'];
     bad.push(`${m.source} isn't fetching${other ? `, so only ${other.source} is drawn` : ''}. ${m.reason}`);
   }
@@ -676,8 +678,9 @@ function picNotice(say, p, win, inside, slow, at) {
   if (miss) bad.push(`${miss.n} of the ${miss.source} ${say.what} didn't load. ${miss.reason}`);
   const lost = at.world && (at.world.a.lost || at.world.b.lost);
   if (lost) bad.push(`This RainViewer scan has holes: ${lost.replace('/', ' of ')} pieces didn't load, and a hole looks like clear sky.`);
-  if (win && !inside) info.push(`${say.name} ${say.is} real ${say.what}, ${clock(win.t0)} to ${clock(win.t1)}. Move the playhead in there to see ${say.is === 'are' ? 'them' : 'it'}.`);
-  else if (slow && !bad.length) info.push(`Loading ${say.name.toLowerCase()}…`);
+  if (win && !inside && win.t1 > win.scan) info.push(`Radar has scans from ${clock(win.t0)} and HRRR's forecast out to ${clock(win.t1)}. Move the playhead in there to see it.`);
+  else if (win && !inside) info.push(`${say.name} ${say.is} real ${say.what}, ${clock(win.t0)} to ${clock(win.t1)}. Move the playhead in there to see ${say.is === 'are' ? 'them' : 'it'}.`);
+  else if (slow && !bad.length) info.push(picAhead ? 'Loading the forecast radar…' : `Loading ${say.name.toLowerCase()}…`);
   if (bad.length) rgNotices.set('pic', { text: bad.concat(info).join(' '), retry: retryPictures });
   else if (info.length) rgNotices.set('pic', { kind: 'info', text: info.join(' ') });
   else rgNotices.clear('pic');
@@ -953,15 +956,15 @@ function warmup() {
   for (const L of layers) L.field.drawTrails(fxCtx, globe, L.mode);
 }
 /* ---- what play runs through, in real time ---- */
-// Radar, vapor and clouds: the last 3 hours of what's been scanned, ending on the newest one. Without
-// them: from the first hour of the run, which is hours ago, out to the end of the range.
-const PIC_BACK = 3 * 3600e3, PIC_PACE = 12 * 60e3 / 60;     // pictures go by at 12 minutes a second at 1×
+// Vapor and clouds: the last 3 hours, ending on the newest picture. Radar: the same, and on into HRRR's
+// forecast as far as the timeline goes. Without them: from the first hour of the run, which is hours ago, out to the end of the range.
+const PIC_BACK = 3 * 3600e3, PIC_PACE = 12 * 60e3 / 60, AHEAD_PACE = 20 * 60e3 / 60;   // scans go by at 12 minutes a second at 1×, the forecast at 20
 let holdTill = 0;
 function loopSpan() {
   const pf = primary(); if (!pf || !pf.cycleISO) return null;
   const c = Date.parse(pf.cycleISO), a = c + pf.fhours[0] * 3600e3, b = c + pf.fhours[pf.fhours.length - 1] * 3600e3;
   const w = PIC_SAY[overlay] && pics[overlay] && pics[overlay].window();
-  if (w) { const from = Math.max(a, w.t0, w.t1 - PIC_BACK), to = Math.min(b, w.t1); if (to - from > 20 * 60e3) return { a: from, b: to, pics: true }; }
+  if (w) { const from = Math.max(a, w.t0, w.scan - PIC_BACK), to = Math.min(b, w.t1); if (to - from > 20 * 60e3) return { a: from, b: to, pics: true, scan: w.t1 > w.scan ? w.scan : null }; }
   return { a, b, pics: false };
 }
 function setPlayhead(ms) { const pf = primary(); ft = fhourToFt(pf, (ms - Date.parse(pf.cycleISO)) / 3600e3); }
@@ -970,7 +973,7 @@ function stepClock(beat) {
   if (holdTill) { if (performance.now() < holdTill) return; holdTill = 0; setPlayhead(s.a); return; }   // a breath on the last one, then back to the start
   const t = playheadMs();
   if (t < s.a - 90e3 || t > s.b + 90e3) { setPlayhead(s.a); return; }
-  if (s.pics) setPlayhead(t + PIC_PACE * LOOP_MUL[loopIdx] * beat); else ft += BASE_FT * LOOP_MUL[loopIdx] * beat;
+  if (s.pics) setPlayhead(t + (picAhead ? AHEAD_PACE : PIC_PACE) * LOOP_MUL[loopIdx] * beat); else ft += BASE_FT * LOOP_MUL[loopIdx] * beat;
   if (playheadMs() >= s.b || ft >= primary().nFrames - 1) { setPlayhead(s.b); holdTill = performance.now() + 1500; }
 }
 // Pressing play starts in the past, unless the playhead was put somewhere on purpose: then it goes on from there.
@@ -1456,13 +1459,14 @@ function renderTicks() {
 let markKey = '';
 function markTimeline() {
   const s = loopSpan(), f = primary(); if (!s) return;
-  const c = Date.parse(f.cycleISO), a = c + f.fhours[0] * 3600e3, b = c + f.fhours[f.fhours.length - 1] * 3600e3, key = [Math.floor(Date.now() / 60e3), a, b, s.pics ? s.a + '-' + s.b : ''].join();
+  const c = Date.parse(f.cycleISO), a = c + f.fhours[0] * 3600e3, b = c + f.fhours[f.fhours.length - 1] * 3600e3, key = [Math.floor(Date.now() / 60e3), a, b, s.pics ? s.a + '-' + s.b + '-' + s.scan : ''].join();
   if (key === markKey) return;
   markKey = key;
   const box = document.getElementById('tlTicks'), at = (t) => clamp((t - a) / (b - a), 0, 1) * 100, now = at(Date.now());
   for (const e of box.querySelectorAll('.tl-past, .tl-now, .tl-loop')) e.remove();
   box.insertAdjacentHTML('afterbegin', `<div class="tl-past" style="width:${now}%"></div>` + (now > 0 && now < 100 ? `<div class="tl-now" style="left:${now}%"></div>` : '') +
-    (s.pics ? `<div class="tl-loop" style="left:${at(s.a)}%;width:${at(s.b) - at(s.a)}%"></div>` : ''));
+    (s.pics ? `<div class="tl-loop" style="left:${at(s.a)}%;width:${at(s.scan || s.b) - at(s.a)}%"></div>` : '') +
+    (s.pics && s.scan && s.b > s.scan ? `<div class="tl-loop ahead" style="left:${at(s.scan)}%;width:${at(s.b) - at(s.scan)}%"></div>` : ''));
 }
 function wireTimeline() {
   const tl = document.getElementById('timeline');
@@ -1516,7 +1520,9 @@ function updateLegend() {
   const dim = (s) => ` <span style="font-size:11px;opacity:.7">${s}</span>`;
   if (overlay === 'radar') {
     const rg = pics.radar && pics.radar.slots.region, ready = rg && !rg.marks;      // NOAA's ready-made picture: its own colors, no shading
-    el.innerHTML = rampLegend(ready ? RAMP_CSS.noaa : RAMP_CSS.radar, '10', '75 dBZ') + (ready ? '' : dim("shaded = US radar can't see"));
+    const run = picAhead && pics.radar.slots.ahead && pics.radar.slots.ahead.run;
+    el.innerHTML = run ? rampLegend(ready ? RAMP_CSS.noaa : RAMP_CSS.radar, '10', '75 dBZ') + ` <span class="fcst">forecast</span>` + dim(`HRRR ${run.slice(11, 13)}z · shaded = it doesn't reach`)
+      : rampLegend(ready ? RAMP_CSS.noaa : RAMP_CSS.radar, '10', '75 dBZ') + (ready ? '' : dim("shaded = US radar can't see"));
     return;
   }
   if (overlay === 'vapor') { el.innerHTML = rampLegend('rgb(10,10,10),rgb(240,240,240)', 'dry', 'moist') + dim('none past 72°'); return; }

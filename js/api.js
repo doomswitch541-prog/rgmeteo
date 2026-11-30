@@ -180,7 +180,7 @@ window.RG_API = (function () {
   }
   return {
     door: 'github',
-    copy: 'GitHub 11/30, 2:27 AM',
+    copy: 'GitHub 11/30, 12:57 PM',
     hosts: HOSTS,
     geo: (file, what) => rgJSON(new URL(`../geo/${file}`, SELF).pathname, what),
     img: (file, what) => rgImage(new URL(`../img/${file}`, SELF).pathname, what),
@@ -198,9 +198,31 @@ window.RG_API = (function () {
           out[slot] = { source: s.source, box: s.box, marks: s.marks, times };
         } catch (e) { out.notFetching.push({ slot, source: s.source, reason: e.message }); }
       }));
+      if (layer === 'radar') {                              // the future: pictures this site's builder made from HRRR
+        try {
+          const a = (await windIndex()).hrrr;
+          if (a) {
+            if (a.why) throw new Error(a.why);
+            if (!/^\d{10}$/.test(a.run)) throw new Error("This site's forecast list couldn't be read.");
+            const t0 = Date.parse(a.cycleISO), times = a.mins.map((m) => t0 + m * MIN).filter((t) => t > Date.now() - 30 * MIN);
+            if (!times.length) throw new Error("This site's newest HRRR run ran out.");
+            out.ahead = { source: 'NOAA HRRR', box: a.box, times, run: a.cycleISO };
+          }
+        } catch (e) { out.notFetching.push({ slot: 'ahead', source: 'NOAA HRRR', reason: e.message }); }
+      }
       return out;
     },
     async picture(layer, slot, t, size) {
+      if (slot === 'ahead') {
+        const a = (await windIndex()).hrrr;
+        if (!a || !a.run) return null;
+        let r;
+        try { r = await fetch(`${HERE}hrrr/${a.run}/${Math.round((t - Date.parse(a.cycleISO)) / MIN)}_${size}.png`, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
+        catch (_) { throw new Error("This site couldn't be reached from this device."); }
+        if (r.status === 404) { kept.delete('wind'); return null; }
+        if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
+        return { blob: await r.blob(), lost: '' };
+      }
       const r = await LAYERS[layer][slot](size).make(t, size);
       return r instanceof Blob ? { blob: r, lost: '' } : r;
     },

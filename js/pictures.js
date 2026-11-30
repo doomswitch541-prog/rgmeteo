@@ -1,15 +1,16 @@
 /* rgmeteo — radar, water vapor and clouds on the page side: what to load, when, and what's ready
  * at the playhead. api.js does the fetching; app.js and glglobe.js draw.
  *
- * Every layer has up to two slots: `world` (coarse, everywhere) and `region` (sharp, on top).
+ * Every layer has up to two slots: `world` (coarse, everywhere) and `region` (sharp, on top). Radar has a
+ * third, `ahead`: the same box, forecast, which takes the regional one's place past the newest scan.
  * Pictures arrive finished and small, are kept compressed, and only the few around the playhead
  * are unpacked. The ones near the playhead load first, then the last few hours behind it.
  *
  *   const p = new PictureLayer('radar', 'full' | 'phone', keep)
  *   p.refresh()      ask for the list of times (again)
  *   p.tick(tMs)      load what's needed around tMs (null = playhead is outside the window)
- *   p.at(tMs)        { world?, region? } each { a, b, mix, box, marks }; a/b = { tag, cv, lost, pixels() }
- *   p.window()       { t0, t1 } of what exists
+ *   p.at(tMs)        { world?, region?, ahead? (true when the region is the forecast) } each { a, b, mix, box, marks }; a/b = { tag, cv, lost, pixels() }
+ *   p.window()       { t0, t1, scan } of what exists; scan = the newest real one
  *   p.err, p.notFetching, p.missed(), p.retry()      what to announce
  */
 const PIC_MIN = 60e3;
@@ -26,10 +27,11 @@ class PictureLayer {
     this.listing = true;
     try {
       const d = await RG_API.pictureList(this.name, this.size);
-      for (const name of ['world', 'region']) {
-        if (!d[name]) continue;
+      for (const name of ['world', 'region', 'ahead']) {
+        if (!d[name]) { if (name === 'ahead') delete this.slots.ahead; continue; }
         const s = this.slots[name] || (this.slots[name] = { blobs: new Map(), bad: new Map(), busy: new Set(), open: new Map() });
-        Object.assign(s, { source: d[name].source, box: d[name].box, times: d[name].times, marks: d[name].marks !== false });
+        if (s.run !== undefined && s.run !== d[name].run) { s.blobs.clear(); s.bad.clear(); s.open.clear(); }   // a newer run has its own say about every time
+        Object.assign(s, { run: d[name].run, source: d[name].source, box: d[name].box, times: d[name].times, marks: d[name].marks !== false });
         const live = new Set(s.times);                      // what rolled off the list is let go
         for (const t of s.blobs.keys()) if (!live.has(t)) s.blobs.delete(t);
         for (const t of s.bad.keys()) if (!live.has(t)) s.bad.delete(t);
@@ -48,8 +50,17 @@ class PictureLayer {
     this.refresh();
   }
   window() {
-    const s = this.slots.region || this.slots.world;
-    return s && s.times.length ? { t0: s.times[0], t1: s.times[s.times.length - 1] } : null;
+    const s = this.slots.region || this.slots.world, a = this.slots.ahead;
+    if (!s || !s.times.length) return null;
+    const scan = s.times[s.times.length - 1], last = a && a.times.length ? a.times[a.times.length - 1] : scan;
+    return { t0: s.times[0], t1: Math.max(scan, last), scan };
+  }
+  // Is this time one the forecast draws? From halfway between the newest scan and the first forecast picture after it.
+  isAhead(tMs) {
+    const a = this.slots.ahead, w = a && this.window();
+    if (!w) return false;
+    const next = a.times.find((t) => t > w.scan);
+    return next !== undefined && tMs > (w.scan + next) / 2;
   }
   missed() {
     for (const s of Object.values(this.slots)) if (s.bad.size) return { n: s.bad.size, source: s.source, reason: s.bad.values().next().value };
@@ -65,6 +76,11 @@ class PictureLayer {
     for (const [name, s] of Object.entries(this.slots)) {
       if (!s.times) continue;
       const open = (t) => !s.blobs.has(t) && !s.bad.has(t) && !s.busy.has(t);
+      if (name === 'ahead') {                               // the forecast: only what's coming up, an hour and a half of it
+        s.times.filter((t) => t > tMs - 20 * PIC_MIN && t < tMs + 90 * PIC_MIN && open(t)).forEach((t) => want.push({ name, s, t, rank: 2 + Math.abs(t - tMs) / PIC_MIN / 10 }));
+        s.times.slice(0, 5).filter(open).forEach((t, i) => want.push({ name, s, t, rank: 4 + i }));   // and the first few, so they're waiting when the loop gets to now
+        continue;
+      }
       const near = s.times.slice().sort((a, b) => Math.abs(a - tMs) - Math.abs(b - tMs));
       near.slice(0, 4).filter(open).forEach((t, i) => want.push({ name, s, t, rank: i }));
       const last = s.times[s.times.length - 1];
@@ -78,7 +94,7 @@ class PictureLayer {
     try {
       const got = await RG_API.picture(this.name, name, t, this.size);
       if (got) s.blobs.set(t, got);
-      else s.times = s.times.filter((x) => x !== t);        // rolled off the list while we were asking
+      else { s.times = s.times.filter((x) => x !== t); if (name === 'ahead') this.listedAt = Math.min(this.listedAt, Date.now() - 4.5 * PIC_MIN); }   // rolled off the list while we were asking; a forecast that did means a newer run
     } catch (e) { s.bad.set(t, e.message); }
     s.busy.delete(t); this.going--;
   }
@@ -130,9 +146,9 @@ class PictureLayer {
     return got;
   }
   at(tMs) {
-    const out = {};
+    const out = {}, ahead = this.isAhead(tMs);
     for (const [name, s] of Object.entries(this.slots)) {
-      if (!s.times) continue;
+      if (!s.times || (name === 'ahead' ? !ahead : ahead)) continue;   // forecast and real scans are never on screen together
       const gap = (name === 'world' && this.name !== 'radar' ? 130 : 45) * PIC_MIN;   // NOAA's global mosaics are hourly
       let lo = null, hi = null;
       for (const t of s.times) { if (!s.blobs.has(t)) continue; if (t <= tMs) lo = t; else { hi = t; break; } }
@@ -146,8 +162,9 @@ class PictureLayer {
         if (!best) continue;
         a = b = best;
       }
-      out[name] = { a, b, mix: a === b ? 0 : (tMs - a.t) / (b.t - a.t), box: s.box, marks: s.marks };
+      out[name === 'ahead' ? 'region' : name] = { a, b, mix: a === b ? 0 : (tMs - a.t) / (b.t - a.t), box: s.box, marks: s.marks };
     }
+    out.ahead = ahead;
     return out;
   }
 }

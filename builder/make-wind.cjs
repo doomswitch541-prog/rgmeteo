@@ -1,9 +1,10 @@
 /* Runs on GitHub four times a day (and by hand anywhere): fetches the newest GFS run from NOAA and
- * the newest euro run from ECMWF, and writes small files for the page.   node make-wind.cjs <folder>
+ * the newest euro run from ECMWF, and the future radar from NOAA's HRRR, and writes small files for the
+ * page.   node make-wind.cjs <folder>
  * Any GFS level or hour that doesn't come in stops it, so a half-made run never goes up. The euro is
  * all or nothing too, but it doesn't stop GFS: the page gets the reason instead of the files. */
 const fs = require('fs'), path = require('path');
-const gfs = require('./gfs'), euro = require('./euro'), { pack } = require('./windpack'), { plainReason } = require('./fetch');
+const gfs = require('./gfs'), euro = require('./euro'), hrrr = require('./hrrr'), { NOAA_PALETTE } = require('./radar-colors'), { pack } = require('./windpack'), { plainReason } = require('./fetch');
 const OUT = path.resolve(process.argv[2] || 'wind');
 const HOURS = [...new Set(gfs.RANGES.flatMap((h) => gfs.fhoursFor(h)))].sort((a, b) => a - b);
 // The euro's hours that fall inside GFS's 5 days, by the real time they're for: every 3 out to 48, every 6 past that.
@@ -33,6 +34,30 @@ async function makeEuro(gfsISO) {
     return { why };
   }
 }
+// The future radar: HRRR's newest run, two sizes of each picture that's still ahead. All or nothing, like the euro.
+async function makeAhead() {
+  const dir = path.join(OUT, 'hrrr');
+  try {
+    const c = await hrrr.latestRun(), run = hrrr.runName(c), t0 = Date.parse(hrrr.cycleISO(c)), mins = hrrr.MINS.filter((m) => t0 + m * 60e3 > Date.now() - 30 * 60e3);
+    fs.mkdirSync(path.join(dir, run), { recursive: true });
+    const jobs = mins.slice();
+    let bytes = 0;
+    const one = async () => {
+      for (let m = jobs.shift(); m; m = jobs.shift()) {
+        const p = hrrr.draw(await hrrr.fetchTwice(c, m), NOAA_PALETTE);   // a phone's real radar here is NOAA's ready-made picture
+        for (const size of ['full', 'phone']) { fs.writeFileSync(path.join(dir, run, `${m}_${size}.png`), p[size]); bytes += p[size].length; }
+      }
+    };
+    await Promise.all([one(), one(), one()]);
+    console.log(`hrrr ${run}z: ${mins.length * 2} files, ${(bytes / 1e6).toFixed(1)} MB`);
+    return { run, cycleISO: hrrr.cycleISO(c), mins, box: hrrr.BOX };
+  } catch (e) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    const why = hrrr.plainReason(e).replace('This PC', 'The builder');
+    console.log(`The future radar didn't come in. ${why}`);
+    return { why };
+  }
+}
 (async () => {
   const c = await gfs.latestCycle(), run = c.cycleDate + String(c.cycleHour).padStart(2, '0');
   const dir = path.join(OUT, run);
@@ -50,9 +75,9 @@ async function makeEuro(gfsISO) {
   };
   const total = jobs.length;
   const d = c.cycleDate, cycleISO = `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6)}T${String(c.cycleHour).padStart(2, '0')}:00:00Z`;
-  const [eu] = await Promise.all([makeEuro(cycleISO), one(), one(), one()]);
+  const [eu, ahead] = await Promise.all([makeEuro(cycleISO), makeAhead(), one(), one(), one()]);
   fs.writeFileSync(path.join(OUT, 'index.json'), JSON.stringify({
-    model: 'gfs', run, cycleISO, euro: eu,
+    model: 'gfs', run, cycleISO, euro: eu, hrrr: ahead,
     made: new Date().toISOString(), header: gfs.outHeader(), levels: gfs.LEVELS, hours: HOURS, columns: gfs.COLUMN_HOURS,
   }));
   console.log(`${run}z: ${total} files, ${(bytes / 1e6).toFixed(1)} MB`);
