@@ -50,6 +50,7 @@
     },
     clear(key) { if (items.delete(key)) render(); },
     has(key) { return items.has(key); },
+    failing(key) { const it = items.get(key); return !!it && it.kind === 'bad'; },   // a real "isn't fetching" line, not "Still loading…"
   };
   // A picture that's kept with the page, unpacked. Same plain words when it can't be had.
   window.rgImage = async function rgImage(url, what) {

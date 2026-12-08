@@ -124,24 +124,39 @@ window.RG_API = (function () {
   };
   /* ---- wind: small files this site's own builder makes from GFS four times a day ---- */
   const HERE = new URL('../wind/', SELF).href;
+  // One of this site's own files, with three tries. A level is 17 to 40 small files asked for at once,
+  // and before this one dropped request (a VPN reconnecting, a phone dozing off mid-load) blanked the
+  // whole level. Tries again 1.5 and then 4 seconds later, on no answer, on a stall past 30 seconds,
+  // or on a 5xx; a 404 or a 403 is a real answer and comes back the first time.
+  async function own(file, as = 'blob', opts = {}) {
+    let why = null;
+    for (let i = 0; i < 3; i++) {
+      if (i) await new Promise((ok) => setTimeout(ok, i === 1 ? 1500 : 4000));
+      const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 30000);
+      try {
+        const r = await fetch(HERE + file, { ...opts, credentials: 'omit', referrerPolicy: 'no-referrer', signal: stop.signal });
+        if (r.status >= 500 && i < 2) { why = `This site answered with error ${r.status}.`; continue; }
+        return { status: r.status, ok: r.ok, body: r.ok ? await r[as]() : null };   // the body inside the try, so a cut-off download counts as a miss too
+      } catch (_) {
+        why = stop.signal.aborted ? 'This site was still sending after 30 seconds.' : "This site couldn't be reached from this device.";
+      } finally { clearTimeout(timer); }
+    }
+    throw new Error(`${why} Three tries.`);
+  }
   const windIndex = () => every('wind', async () => {
-    let r;
-    try { r = await fetch(HERE + 'index.json', { cache: 'no-cache', credentials: 'omit', referrerPolicy: 'no-referrer' }); }
-    catch (_) { throw new Error("This site couldn't be reached from this device."); }
+    const r = await own('index.json', 'text', { cache: 'no-cache' });
     if (!r.ok) throw new Error(r.status === 404 ? "This site doesn't have any wind on it yet." : `This site answered with error ${r.status}.`);
-    return r.json();
+    try { return JSON.parse(r.body); } catch (_) { throw new Error("This site's wind list couldn't be read."); }
   });
   const fhoursFor = (hours) => { const step = hours <= 12 ? 1 : hours <= 48 ? 3 : 6, a = []; for (let h = 0; h <= hours; h += step) a.push(h); return a; };
   const files = new Map();                                  // name -> the small file as it came, so ranges share hours without filling a phone's memory
   async function frameFile(f) {
     if (!files.has(f)) {
       const p = (async () => {
-        let r;
-        try { r = await fetch(HERE + f, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
-        catch (_) { throw new Error("This site couldn't be reached from this device."); }
+        const r = await own(f);
         if (r.status === 404) { kept.delete('wind'); throw new Error('A newer run just replaced this one. Try again gets it.'); }
         if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
-        return r.blob();
+        return r.body;
       })();
       p.catch(() => files.delete(f));
       files.set(f, p);
@@ -171,16 +186,14 @@ window.RG_API = (function () {
     return { header: ix.header, level, source: 'euro', cycleISO: e.cycleISO, fhours, frames: got };
   }
   async function column(run, fhour, kind = 'column') {
-    let r;
-    try { r = await fetch(`${HERE}${run}/${kind}_f${String(fhour).padStart(3, '0')}.bin`, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
-    catch (_) { throw new Error("This site couldn't be reached from this device."); }
+    const r = await own(`${run}/${kind}_f${String(fhour).padStart(3, '0')}.bin`);
     if (r.status === 404) { kept.delete('wind'); throw new Error('A newer run just replaced this one. Tapping a level gets it.'); }
     if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
-    return rgUnpackWind(await r.blob());
+    return rgUnpackWind(r.body);
   }
   return {
     door: 'github',
-    copy: 'GitHub 11/30, 12:57 PM',
+    copy: 'GitHub 12/8, 4:58 PM',
     hosts: HOSTS,
     geo: (file, what) => rgJSON(new URL(`../geo/${file}`, SELF).pathname, what),
     img: (file, what) => rgImage(new URL(`../img/${file}`, SELF).pathname, what),
@@ -216,12 +229,10 @@ window.RG_API = (function () {
       if (slot === 'ahead') {
         const a = (await windIndex()).hrrr;
         if (!a || !a.run) return null;
-        let r;
-        try { r = await fetch(`${HERE}hrrr/${a.run}/${Math.round((t - Date.parse(a.cycleISO)) / MIN)}_${size}.png`, { credentials: 'omit', referrerPolicy: 'no-referrer' }); }
-        catch (_) { throw new Error("This site couldn't be reached from this device."); }
+        const r = await own(`hrrr/${a.run}/${Math.round((t - Date.parse(a.cycleISO)) / MIN)}_${size}.png`);
         if (r.status === 404) { kept.delete('wind'); return null; }
         if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
-        return { blob: await r.blob(), lost: '' };
+        return { blob: r.body, lost: '' };
       }
       const r = await LAYERS[layer][slot](size).make(t, size);
       return r instanceof Blob ? { blob: r, lost: '' } : r;

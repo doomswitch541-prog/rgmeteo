@@ -3,6 +3,7 @@
 // kills this whole file in the browser. Reuse the global; don't redeclare it.
 let baseCanvas, baseCtx, fxCanvas, fxCtx, W, H, globe;
 let ft = 0, playing = false, scrubbing = false;
+let followNow = false;                               // the playhead rides the clock (opened on now, or the Now button) until somebody moves it
 let overlay = 'none';
 let baseDirty = true;
 let zoom = 1;                 // globe zoom (scales the orthographic radius)
@@ -111,6 +112,7 @@ async function boot() {
   buildLayersMenu();
   buildCompareMenu(); syncCompareBtn();
   bind('playBtn', 'onclick', togglePlay);
+  bind('nowBtn', 'onclick', jumpNow);
   const pb = document.getElementById('playBtn'); if (pb) pb.textContent = playing ? '❚❚' : '▶';
   bind('speedBtn', 'onclick', cycleLoop);
   const sb = document.getElementById('speedBtn'); if (sb) sb.textContent = '⏱ ' + LOOP_LABELS[loopIdx];
@@ -853,11 +855,16 @@ function euroNotice(why) {
 let leftAt = 0;
 document.addEventListener('visibilitychange', async () => {
   if (document.hidden) { leftAt = Date.now(); return; }
-  if (!leftAt || Date.now() - leftAt < 30 * 60e3) return;
+  if (!leftAt || Date.now() - leftAt < 30 * 60e3) { leftAt = 0; windAgain(); return; }
   leftAt = 0; columns.clear(); capeField = null; capeTried = null;
   await rebuildLayers();
   wantMs = null; setClock(); clearFx();
 });
+// Wind that died loading tries again by itself when the page is back on screen or the network comes
+// back, so a phone that dozed off mid-load or a VPN reconnect doesn't leave "No wind is drawn" up
+// until somebody presses Try again.
+function windAgain() { if (rgNotices.failing('gfs') || rgNotices.failing('euro')) retryGfs(); }
+window.addEventListener('online', windAgain);
 function retryGfs() {
   columns.clear(); capeField = null; capeTried = null;
   rebuildLayers();
@@ -903,8 +910,9 @@ function setClock() {
   const pf = primary();
   if (!pf || !pf.cycleISO) { ft = 0; return; }
   const c = Date.parse(pf.cycleISO), t0 = c + pf.fhours[0] * 3600e3, t1 = c + pf.fhours[pf.fhours.length - 1] * 3600e3;
-  const t = [wantMs, Date.now()].find((x) => x !== null && x >= t0 && x <= t1);   // where it was, else right now, else the first hour
+  const now = Date.now(), t = [wantMs, now].find((x) => x !== null && x >= t0 && x <= t1);   // where it was, else right now, else the first hour
   ft = t === undefined ? 0 : fhourToFt(pf, (t - c) / 3600e3);
+  if (wantMs === null) followNow = t === now;
 }
 async function rebuildLayers() {
   if (primary()) wantMs = playheadMs();
@@ -968,6 +976,25 @@ function loopSpan() {
   return { a, b, pics: false };
 }
 function setPlayhead(ms) { const pf = primary(); ft = fhourToFt(pf, (ms - Date.parse(pf.cycleISO)) / 3600e3); }
+// The Now button: the playhead on this minute, the loop held, and it rides the clock from there.
+function jumpNow() {
+  const pf = primary(); if (!pf || !pf.cycleISO || nowAt(pf) === null) return;
+  if (playing) togglePlay();
+  holdTill = 0; setPlayhead(Date.now()); followNow = true; clearFx();
+}
+// Where right now sits on the timeline, 0 to 1, or null when the run doesn't cover it.
+function nowAt(f) {
+  if (!f || !f.cycleISO) return null;
+  const c = Date.parse(f.cycleISO), a = c + f.fhours[0] * 3600e3, b = c + f.fhours[f.fhours.length - 1] * 3600e3, n = (Date.now() - a) / (b - a);
+  return n >= 0 && n <= 1 ? n : null;
+}
+// How far the playhead is from right now, in words: "now", "in 5 h", "3 h ago", "in 2 d 4 h".
+function fromNow(ms) {
+  const m = Math.round(ms / 60e3), a = Math.abs(m);
+  if (a < 5) return { k: 'now', s: 'now' };
+  const h = Math.round(a / 60), span = a < 60 ? `${a} min` : h < 48 ? `${h} h` : `${Math.floor(h / 24)} d${h % 24 ? ` ${h % 24} h` : ''}`;
+  return m > 0 ? { k: 'ahead', s: `in ${span}` } : { k: 'past', s: `${span} ago` };
+}
 function stepClock(beat) {
   const s = loopSpan(); if (!s) return;
   if (holdTill) { if (performance.now() < holdTill) return; holdTill = 0; setPlayhead(s.a); return; }   // a breath on the last one, then back to the start
@@ -1403,6 +1430,7 @@ function updateLayersBtn() {
 }
 function togglePlay() {
   playing = !playing;
+  if (playing) followNow = false;
   if (playing && primary()) startLoop();
   document.getElementById('playBtn').textContent = playing ? '❚❚' : '▶';
 }
@@ -1463,10 +1491,13 @@ function markTimeline() {
   if (key === markKey) return;
   markKey = key;
   const box = document.getElementById('tlTicks'), at = (t) => clamp((t - a) / (b - a), 0, 1) * 100, now = at(Date.now());
-  for (const e of box.querySelectorAll('.tl-past, .tl-now, .tl-loop')) e.remove();
-  box.insertAdjacentHTML('afterbegin', `<div class="tl-past" style="width:${now}%"></div>` + (now > 0 && now < 100 ? `<div class="tl-now" style="left:${now}%"></div>` : '') +
+  for (const e of box.querySelectorAll('.tl-past, .tl-now, .tl-nowlab, .tl-loop')) e.remove();
+  const wide = box.clientWidth || 1, flip = now / 100 * wide > wide - 34;   // near the right end the word sits on the line's left
+  box.insertAdjacentHTML('afterbegin', `<div class="tl-past" style="width:${now}%"></div>` + (now > 0 && now < 100 ? `<div class="tl-now" style="left:${now}%"></div><div class="tl-nowlab${flip ? ' flip' : ''}" style="left:${now}%">NOW</div>` : '') +
     (s.pics ? `<div class="tl-loop" style="left:${at(s.a)}%;width:${at(s.scan || s.b) - at(s.a)}%"></div>` : '') +
     (s.pics && s.scan && s.b > s.scan ? `<div class="tl-loop ahead" style="left:${at(s.scan)}%;width:${at(s.b) - at(s.scan)}%"></div>` : ''));
+  const word = box.querySelector('.tl-nowlab'), r = word && word.getBoundingClientRect();   // an hour label under the word NOW steps aside
+  for (const e of box.querySelectorAll('.tl-lab')) { const q = e.getBoundingClientRect(); e.classList.toggle('hush', !!r && q.right > r.left - 8 && q.left < r.right + 8); }
 }
 function wireTimeline() {
   const tl = document.getElementById('timeline');
@@ -1475,8 +1506,9 @@ function wireTimeline() {
     const f = primary(); if (!f) return;
     const rect = tl.getBoundingClientRect();
     const x = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const h0 = f.fhours[0], hEnd = f.fhours[f.fhours.length - 1];
-    ft = fhourToFt(f, h0 + x * (hEnd - h0));
+    const h0 = f.fhours[0], hEnd = f.fhours[f.fhours.length - 1], n = nowAt(f);
+    followNow = n !== null && Math.abs(x - n) * rect.width < 14;   // a finger's width from the NOW line lands on this minute
+    if (followNow) setPlayhead(Date.now()); else ft = fhourToFt(f, h0 + x * (hEnd - h0));
     clearFx();
   };
   tl.addEventListener('pointerdown', (e) => { dragging = true; scrubbing = true; holdTill = 0; setFromX(e.clientX); tl.setPointerCapture(e.pointerId); });
@@ -1485,15 +1517,18 @@ function wireTimeline() {
 }
 function updateTime() {
   const f = primary(); if (!f || !f.fhours) return;
+  if (followNow && !playing && !scrubbing && f.cycleISO && nowAt(f) !== null && Math.abs(playheadMs() - Date.now()) > 30e3) setPlayhead(Date.now());
   markTimeline();
   const h0 = f.fhours[0], span = (f.fhours[f.fhours.length - 1] - h0) || 1;
   document.getElementById('tlHead').style.left = (((ftToFhour(f, ft) - h0) / span) * 100) + '%';
-  const el = document.getElementById('tlTime');
+  const el = document.getElementById('tlTime'), nb = document.getElementById('nowBtn');
   if (f.cycleISO) {
-    const d = validDate(f, ft);
+    const d = validDate(f, ft), rel = fromNow(d.getTime() - Date.now());
     const cst = inCT(d, { weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
     const pst = inPT(d, { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
-    el.innerHTML = `<b>${cst}</b> <span class="z2">· ${pst}</span>`;
+    const html = `<b>${cst}</b> <span class="z2">· ${pst}</span> <span class="rel ${rel.k}">${rel.s}</span>`;
+    if (el.innerHTML !== html) el.innerHTML = html;
+    if (nb) { nb.classList.toggle('away', rel.k !== 'now' && nowAt(f) !== null); nb.disabled = nowAt(f) === null; }
   } else {
     el.textContent = 'T+' + Math.round((ft / f.nFrames) * 24) + 'h';
   }
