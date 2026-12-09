@@ -1,12 +1,27 @@
-/* Runs on GitHub four times a day (and by hand anywhere): fetches the newest GFS run from NOAA and
+/* Runs on GitHub every hour (and by hand anywhere): fetches the newest GFS run from NOAA and
  * the newest euro run from ECMWF, and the future radar from NOAA's HRRR, and writes small files for the
- * page.   node make-wind.cjs <folder>
+ * page.   node make-wind.cjs <folder> [kept folder]
  * Any GFS level or hour that doesn't come in stops it, so a half-made run never goes up. The euro is
  * all or nothing too, but it doesn't stop GFS: the page gets the reason instead of the files. */
 const fs = require('fs'), path = require('path');
 const gfs = require('./gfs'), euro = require('./euro'), hrrr = require('./hrrr'), { NOAA_PALETTE } = require('./radar-colors'), { pack } = require('./windpack'), { plainReason } = require('./fetch');
 const OUT = path.resolve(process.argv[2] || 'wind');
 const HOURS = [...new Set(gfs.RANGES.flatMap((h) => gfs.fhoursFor(h)))].sort((a, b) => a - b);
+// The last good build's GFS and euro files, kept by GitHub between builds. GFS makes a new run every 6 hours
+// and the euro every 12, so most hourly builds have the same runs: a file that's kept for the same run is
+// copied instead of asked for again, and NOAA and ECMWF only hear from this when a run is new.
+const KEPT = process.argv[3] ? path.resolve(process.argv[3]) : null;
+let reused = 0, fetched = 0;
+function keptFile(rel) { if (!KEPT) return null; try { return fs.readFileSync(path.join(KEPT, rel)); } catch (_) { return null; } }
+// What the next build can reuse: this build's GFS and euro, nothing else. The workflow saves it only when
+// something in it came new, under the two runs' names.
+function keep(run, eu) {
+  fs.rmSync(KEPT, { recursive: true, force: true });
+  fs.cpSync(path.join(OUT, run), path.join(KEPT, run), { recursive: true });
+  if (eu.run) fs.cpSync(path.join(OUT, 'euro', eu.run), path.join(KEPT, 'euro', eu.run), { recursive: true });
+  if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `save=${fetched ? 'yes' : 'no'}\nkey=${run}-${eu.run || 'none'}\n`);
+  console.log(`GFS and euro: ${reused} files reused from the last build, ${fetched} new.`);
+}
 // The euro's hours that fall inside GFS's 5 days, by the real time they're for: every 3 out to 48, every 6 past that.
 async function makeEuro(gfsISO) {
   const dir = path.join(OUT, 'euro');
@@ -19,8 +34,10 @@ async function makeEuro(gfsISO) {
     let bytes = 0;
     const one = async () => {
       for (let j = jobs.shift(); j; j = jobs.shift()) {
-        const buf = pack(await euro.fetchFrame(c, j.level, j.h), gfs.outHeader());
-        fs.writeFileSync(path.join(dir, run, `${j.level}_f${String(j.h).padStart(3, '0')}.bin`), buf);
+        const name = `${j.level}_f${String(j.h).padStart(3, '0')}.bin`, old = keptFile(path.join('euro', run, name));
+        const buf = old || pack(await euro.fetchFrame(c, j.level, j.h), gfs.outHeader());
+        if (old) reused++; else fetched++;
+        fs.writeFileSync(path.join(dir, run, name), buf);
         bytes += buf.length;
       }
     };
@@ -66,6 +83,9 @@ async function makeAhead() {
   let bytes = 0;
   const one = async () => {
     for (let j = jobs.shift(); j; j = jobs.shift()) {
+      const name = `${j.level}_f${String(j.h).padStart(3, '0')}.bin`, old = keptFile(path.join(run, name));
+      if (old) { fs.writeFileSync(path.join(dir, name), old); bytes += old.length; reused++; continue; }
+      fetched++;
       const frame = j.level === 'column' ? await gfs.fetchColumnTwice(c, j.h) : j.level === 'sounding' ? await gfs.fetchSoundingTwice(c, j.h) : await gfs.fetchFrameTwice(c, j.level, j.h);
       const buf = pack(frame, gfs.outHeader());
       fs.writeFileSync(path.join(dir, `${j.level}_f${String(j.h).padStart(3, '0')}.bin`), buf);
@@ -81,4 +101,5 @@ async function makeAhead() {
     made: new Date().toISOString(), header: gfs.outHeader(), levels: gfs.LEVELS, hours: HOURS, columns: gfs.COLUMN_HOURS,
   }));
   console.log(`${run}z: ${total} files, ${(bytes / 1e6).toFixed(1)} MB`);
+  if (KEPT) keep(run, eu);
 })().catch((e) => { console.error(`Wind didn't come in. ${plainReason(e, 'NOAA')}`); process.exit(1); });

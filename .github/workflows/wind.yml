@@ -3,10 +3,14 @@ name: Wind and Pages
 # Builds small wind files from NOAA's newest GFS run and publishes the page with them. Nothing is
 # committed, so the repo doesn't grow. If NOAA doesn't answer, this stops and the page that's
 # already up stays up.
+#
+# Every hour: GitHub skips or delays a lot of scheduled runs (14 of 35 ran from 11/30 to 12/8, most of
+# them 2 to 5 hours late), so more chances means more of them land. Each one gets the newest HRRR for the
+# future radar; GFS and the euro come from the last build's kept copy unless there's a new run.
 
 on:
   schedule:
-    - cron: '35 4,10,16,22 * * *'
+    - cron: '35 * * * *'
   push:
     branches: [main]
   workflow_dispatch:
@@ -32,8 +36,24 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      # The last good build's GFS and euro files. The builder's own fingerprint is in the name, so a change
+      # to how files are made starts fresh instead of reusing ones made the old way.
+      - name: Last build's GFS and euro
+        uses: actions/cache/restore@v6
+        with:
+          path: kept
+          key: models-${{ hashFiles('builder/**') }}-none
+          restore-keys: models-${{ hashFiles('builder/**') }}-
       - name: Make the wind
-        run: node builder/make-wind.cjs out/wind
+        id: make
+        run: node builder/make-wind.cjs out/wind kept
+      - name: Keep this build's GFS and euro for the next one
+        if: steps.make.outputs.save == 'yes'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: kept
+          key: models-${{ hashFiles('builder/**') }}-${{ steps.make.outputs.key }}
       - name: Gather the page
         run: |
           cp -r index.html webgl.html manifest.webmanifest styles.css js geo icons img .nojekyll out/
