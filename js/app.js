@@ -1360,9 +1360,11 @@ function buildLayersMenu() {
   const btn = document.getElementById('layersBtn'); if (!btn) return;
   const pop = document.createElement('div'); pop.className = 'panel layers-pop'; pop.id = 'layersPop'; pop.hidden = true;
   const bases = [['none', 'None'], ['temp', 'Temperature'], ['cape', 'Instability (CAPE)'], ['wind', 'Wind speed'], ['radar', 'Radar'], ['vapor', 'Water vapor'], ['clouds', 'Clouds']];
-  pop.innerHTML = `<div class="lp-h">Base map</div>` +
+  // Three groups, so a phone can stand them in two columns (base map and this copy on the left, lines and places on
+  // the right) and the whole menu shows at once. On a wide screen they stack in this same order.
+  pop.innerHTML = `<div class="lp-col a"><div class="lp-h">Base map</div>` +
     bases.map(([v, l]) => `<label class="lp-opt"><input type="radio" name="ovbase" value="${v}"${v === 'none' ? ' checked' : ''}><span>${l}</span></label>`).join('') +
-    `<div class="lp-h">Lines</div>` +
+    `</div><div class="lp-col b"><div class="lp-h">Lines</div>` +
     `<label class="lp-opt"><input type="checkbox" id="isoChk"><span>Pressure isobars</span></label>` +
     `<label class="lp-opt"><input type="checkbox" id="landChk" checked><span>Land color</span></label>` +
     `<label class="lp-opt"><input type="checkbox" id="lightChk" checked><span>City lights</span></label>` +
@@ -1372,8 +1374,8 @@ function buildLayersMenu() {
     `<label class="lp-opt"><input type="checkbox" id="cityChk" checked><span>Cities</span></label>` +
     `<label class="lp-opt"><input type="checkbox" id="lmkChk" checked><span>Landmarks</span></label>` +
     (gpuAvail ? `<div class="lp-h">Wind</div>` +
-      `<label class="lp-opt"><input type="checkbox" id="gpuChk"><span>GPU wind (HD)</span><span class="lp-tag">beta</span></label>` : '');
-  pop.insertAdjacentHTML('beforeend', '<div class="lp-h">This copy</div><label class="lp-opt"><input type="checkbox" id="touchChk"><span>Show touches</span></label><div class="lp-dev" id="devLine"></div>');
+      `<label class="lp-opt"><input type="checkbox" id="gpuChk"><span>GPU wind (HD)</span><span class="lp-tag">beta</span></label>` : '') + `</div>`;
+  pop.insertAdjacentHTML('beforeend', '<div class="lp-col c"><div class="lp-h">This copy</div><label class="lp-opt"><input type="checkbox" id="touchChk"><span>Show touches</span></label><div class="lp-dev" id="devLine"></div></div>');
   document.getElementById('stage').appendChild(pop);
   btn.onclick = (e) => { e.stopPropagation(); document.getElementById('comparePop').hidden = true; pop.hidden = !pop.hidden; };
   pop.addEventListener('click', (e) => e.stopPropagation());

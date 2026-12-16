@@ -346,6 +346,32 @@ button, a, label, input { -webkit-tap-highlight-color: transparent; }
 .tl-time .sep { font-style: normal; }
 @media (max-width: 640px), (max-height: 520px) and (orientation: landscape) { .tl-time .sep { display: none; } }
 .vp-band { fill: color-mix(in srgb, var(--panel) 92%, black); }
+.lp-col + .lp-col > .lp-h:first-child { margin-top: 9px; }
+.lp-col:not(:last-child) > .lp-opt:last-child { border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent); }
+@media (min-width: 360px) and (max-width: 640px) {
+  #layersPop { right: 16px; }
+  #layersPop:not([hidden]) { display: grid; grid-template-columns: 1fr 1fr; grid-template-areas: "a b" "c b"; column-gap: 18px; align-content: start; }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+  #layersPop { width: 512px; max-width: calc(100vw - 120px); max-height: calc(100vh - 108px - env(safe-area-inset-bottom)); }
+  #layersPop:not([hidden]) { display: grid; grid-template-columns: 1fr 1fr 1fr; grid-template-areas: "a b c"; column-gap: 14px; align-content: start; }
+  #layersPop .lp-col.c > .lp-h:first-child { margin-top: 0; }
+}
+@media (min-width: 360px) and (max-width: 640px), (max-height: 520px) and (orientation: landscape) {
+  #layersPop .lp-col.a { grid-area: a; }
+  #layersPop .lp-col.b { grid-area: b; }
+  #layersPop .lp-col.c { grid-area: c; }
+  #layersPop .lp-col.b > .lp-h:first-child { margin-top: 0; }
+  #layersPop .lp-col.b > .lp-opt:last-child { border-bottom: 0; }
+  #layersPop .lp-dev { max-width: none; }
+}
+@media (max-width: 640px) { .lp-opt { min-height: 34px; } }
+.layers-pop { --p: color-mix(in srgb, var(--panel) 92%, black);
+  background: linear-gradient(var(--p) 35%, transparent) top / 100% 34px no-repeat local,
+    linear-gradient(transparent, var(--p) 65%) bottom / 100% 34px no-repeat local,
+    linear-gradient(color-mix(in srgb, var(--accent) 30%, transparent), transparent) top / 100% 12px no-repeat scroll,
+    linear-gradient(transparent, color-mix(in srgb, var(--accent) 30%, transparent)) bottom / 100% 12px no-repeat scroll,
+    var(--p); }
 html.doc, html.doc body { position: static; height: auto; overflow: visible; }
 html.doc { overflow-y: auto; overscroll-behavior: auto; scroll-padding-top: 60px; }
 html.doc body { display: block; min-height: 100dvh; }
