@@ -191,14 +191,20 @@ window.RG_API = (function () {
     if (!r.ok) throw new Error(`This site answered with error ${r.status}.`);
     return rgUnpackWind(r.body);
   }
+  // Which runs are on the page, for the guide.
+  async function runs() {
+    const ix = await windIndex(), of = (x) => (x && !x.why ? x.cycleISO : null);
+    return { gfs: ix.cycleISO, made: ix.made, euro: of(ix.euro), hrrr: of(ix.hrrr) };
+  }
   return {
     door: 'github',
-    copy: 'GitHub 12/9, 5:10 PM',
+    copy: 'GitHub 12/16, 3:57 PM',
     hosts: HOSTS,
     geo: (file, what) => rgJSON(new URL(`../geo/${file}`, SELF).pathname, what),
     img: (file, what) => rgImage(new URL(`../img/${file}`, SELF).pathname, what),
     wind,
     euro,
+    runs,
     column,
     station: null,
     async pictureList(layer, size) {

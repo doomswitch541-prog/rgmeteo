@@ -113,6 +113,7 @@ async function boot() {
   buildCompareMenu(); syncCompareBtn();
   bind('playBtn', 'onclick', togglePlay);
   bind('nowBtn', 'onclick', jumpNow);
+  document.addEventListener('touchstart', () => {}, { passive: true });   // an iPhone only shows a button's pressed look when the page listens for touches
   const pb = document.getElementById('playBtn'); if (pb) pb.textContent = playing ? '❚❚' : '▶';
   bind('speedBtn', 'onclick', cycleLoop);
   const sb = document.getElementById('speedBtn'); if (sb) sb.textContent = '⏱ ' + LOOP_LABELS[loopIdx];
@@ -1422,8 +1423,8 @@ function setGPU(on) {
 function updateLayersBtn() {
   const btn = document.getElementById('layersBtn'); if (!btn) return;
   const parts = [];
-  if (overlay !== 'none') parts.push(overlay);
-  if (isobars) parts.push('isobars');
+  if (overlay !== 'none') parts.push(overlay === 'cape' ? 'CAPE' : overlay[0].toUpperCase() + overlay.slice(1));
+  if (isobars) parts.push('Isobars');
   if (useGPU) parts.push('GPU');
   btn.textContent = parts.length > 1 ? `☰ ${parts[0]} +${parts.length - 1}` : parts.length ? '☰ ' + parts[0] : '☰ Layers';
   btn.title = parts.length ? parts.join(', ') : 'Choose map layers';
@@ -1526,7 +1527,7 @@ function updateTime() {
     const d = validDate(f, ft), rel = fromNow(d.getTime() - Date.now());
     const cst = inCT(d, { weekday: 'short', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
     const pst = inPT(d, { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
-    const html = `<b>${cst}</b> <span class="z2">· ${pst}</span> <span class="rel ${rel.k}">${rel.s}</span>`;
+    const html = `<b>${cst}</b> <span class="z2"><i class="sep">· </i>${pst}</span> <span class="rel ${rel.k}">${rel.s}</span>`;
     if (el.innerHTML !== html) el.innerHTML = html;
     if (nb) { nb.classList.toggle('away', rel.k !== 'now' && nowAt(f) !== null); nb.disabled = nowAt(f) === null; }
   } else {
@@ -1723,13 +1724,28 @@ function nearestCity(lon, lat) {
   if (!cities.length) return null;
   let best = null, bd = Infinity;
   for (const c of cities) { const d = haversine(lat, lon, c.lat, c.lon); if (d < bd) { bd = d; best = c; } }
-  return { name: best.n, cc: best.c, km: bd, dir: compass(bearing(lat, lon, best.lat, best.lon)) };
+  return { name: best.n, cc: best.c, km: bd };
 }
+// What a dot answers with: the closest of the read-out's own cities, every city name written on the globe,
+// and a landmark when the dot is within 25 miles of it.
+let named = [], namedKey = '';
+function nearestPlace(lon, lat) {
+  const key = cities.length + '/' + places.length;
+  if (key !== namedKey) {
+    const at = new Map(cities.map((c) => [c.n.toLowerCase(), c]));
+    named = cities.concat(places.filter((p) => { const c = at.get(p.n.toLowerCase()); return !c || haversine(c.lat, c.lon, p.lat, p.lon) > 150; }));
+    namedKey = key;
+  }
+  let best = null, bd = Infinity;
+  for (const c of named) { const d = haversine(lat, lon, c.lat, c.lon); if (d < bd) { bd = d; best = c; } }
+  for (const m of LANDMARKS) { const d = haversine(lat, lon, m.lat, m.lon); if (d < bd && d < 40) { bd = d; best = m; } }
+  return best && { name: best.n, cc: best.c || '', km: bd, dir: compass(bearing(best.lat, best.lon, lat, lon)) };   // which way the dot is from the place
+}
+const whereFrom = (c) => { const mi = Math.round(kmToMi(c.km)); return mi < 3 ? 'at' : `${mi} mi ${c.dir} of`; };
 function cityLine(lon, lat) {
-  const c = nearestCity(lon, lat);
+  const c = nearestPlace(lon, lat);
   if (!c) return '';
-  const dist = c.km < 1 ? 'here' : `${Math.round(kmToMi(c.km))} mi ${c.dir}`;
-  return `<div class="ro-city">near <b>${esc(c.name)}</b>, ${esc(c.cc)} · ${dist}</div>`;
+  return `<div class="ro-city">${whereFrom(c)} <b>${esc(c.name)}</b>${c.cc ? ', ' + esc(c.cc) : ''}</div>`;
 }
 function readAt(px, py) {
   const geo = globe.invert(px, py);
@@ -1758,7 +1774,7 @@ function freshenRead() {
 const mphFrom = (w) => `${msToMph(Math.hypot(w.u, w.v)).toFixed(0)} mph ${compass(windFrom(w.u, w.v))}`;
 function readGeo(geo) {
   const panel = document.getElementById('readout'), was = panel.scrollTop;
-  const loc = `${fmtLat(geo.lat)}, ${fmtLon(geo.lon)}`, near = nearestCity(geo.lon, geo.lat);
+  const loc = `${fmtLat(geo.lat)}, ${fmtLon(geo.lon)}`, near = nearestPlace(geo.lon, geo.lat);
   let sum, body;
   if (layers.length === 2 && models()) ({ sum, body } = modelsRead(geo, loc));
   else if (layers.length === 2) {
@@ -1780,7 +1796,7 @@ function readGeo(geo) {
     const tend = mslpTendency3h(layers[0].field, geo.lon, geo.lat);
     const tendSpan = (tend !== null && Math.abs(tend) >= 0.3)
       ? ` <span class="dim" style="color:${tend > 0 ? 'rgba(150,200,255,.95)' : 'rgba(255,170,120,.98)'}">${tend > 0 ? '↑' : '↓'}${Math.abs(tend).toFixed(1)} mb/3h</span>` : '';
-    sum = `<b>${mphFrom(w)}</b>${w.t !== undefined ? ` <b>${cToF(w.t).toFixed(0)}°F</b>` : ''} <span class="dim">${near ? esc(near.name) : loc}</span>`;
+    sum = `<b>${msToMph(spd) < 0.5 ? 'calm' : `${compass(windFrom(w.u, w.v))} wind ${msToMph(spd).toFixed(0)} mph`}</b>${w.t !== undefined ? ` <b>${cToF(w.t).toFixed(0)}°F</b>` : ''} <span class="dim">${near ? `${whereFrom(near)} ${esc(near.name)}` : loc}</span>`;
     body =
       `<div class="ro-h">${loc} · ${lvlLabel(layers[0].level)}${layers[0].model === 'euro' ? ', euro' : ''}</div>` +
       cityLine(geo.lon, geo.lat) +
@@ -1928,7 +1944,7 @@ function skewPanel(rows) {
 // right now. A level that's under the ground here isn't real air, so it's marked and gets no wind.
 function heightChart(rows) {
   const TOP = 42000, H = 206, y = (x) => 198 - x / TOP * 186, ground = rows[0].ground;
-  let g = '';
+  let g = '', bands = '', words = '';                     // the lines and dots, then a band behind each row of words, then the words and arrows
   for (let k = 0; k <= 40; k += 10) g += `<line x1="34" x2="318" y1="${y(k * 1000)}" y2="${y(k * 1000)}" class="vp-grid"/><text x="30" y="${y(k * 1000) + 3}" class="vp-ax" text-anchor="end">${k ? k + 'k' : '0'}</text>`;
   if (ground > 250) g += `<rect x="34" width="284" y="${y(ground).toFixed(1)}" height="${(y(0) - y(ground)).toFixed(1)}" class="vp-dirt"/>`;
   let floor = H;                                            // keep the words from landing on each other; the dot stays at its true height
@@ -1936,13 +1952,14 @@ function heightChart(rows) {
   for (const r of rows) {
     const yy = y(r.at).toFixed(1), ty = r.ty.toFixed(1);
     g += `<line x1="38" x2="318" y1="${yy}" y2="${yy}" stroke="${r.color}" stroke-width="1" opacity=".4"/><circle cx="42" cy="${yy}" r="3.2" fill="${r.color}"/>`;
-    g += `<text x="52" y="${ty}" class="vp-t"><tspan class="vp-b">${r.lab}</tspan><tspan class="vp-d" dx="5">${r.under ? '' : feet(r.at)}</tspan></text>`;
-    if (r.under) { g += `<text x="318" y="${ty}" class="vp-t vp-off" text-anchor="end">below the ground here</text>`; continue; }
+    bands += `<rect x="48" y="${(r.ty - 9.2).toFixed(1)}" width="272" height="10.8" class="vp-band"/>`;
+    words += `<text x="52" y="${ty}" class="vp-t"><tspan class="vp-b">${r.lab}</tspan><tspan class="vp-d" dx="5">${r.under ? '' : feet(r.at)}</tspan></text>`;
+    if (r.under) { words += `<text x="318" y="${ty}" class="vp-t vp-off" text-anchor="end">below the ground here</text>`; continue; }
     const len = Math.max(6, Math.min(18, 5 + r.mph * 0.12));
-    g += `<g transform="translate(180 ${(r.ty - 4).toFixed(1)}) rotate(${((r.from + 180) % 360).toFixed(0)})" stroke="${r.color}" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M0 ${len / 2} V${-len / 2} M-3 ${-len / 2 + 4} L0 ${-len / 2} L3 ${-len / 2 + 4}"/></g>`;
-    g += `<text x="198" y="${ty}" class="vp-t"><tspan class="vp-b">${r.mph.toFixed(0)}</tspan><tspan class="vp-d" dx="4">mph ${compass(r.from)}</tspan></text><text x="318" y="${ty}" class="vp-t vp-d" text-anchor="end">${cToF(r.t).toFixed(0)}°F</text>`;
+    words += `<g transform="translate(180 ${(r.ty - 4).toFixed(1)}) rotate(${((r.from + 180) % 360).toFixed(0)})" stroke="${r.color}" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M0 ${len / 2} V${-len / 2} M-3 ${-len / 2 + 4} L0 ${-len / 2} L3 ${-len / 2 + 4}"/></g>`;
+    words += `<text x="198" y="${ty}" class="vp-t"><tspan class="vp-b">${r.mph.toFixed(0)}</tspan><tspan class="vp-d" dx="4">mph ${compass(r.from)}</tspan></text><text x="318" y="${ty}" class="vp-t vp-d" text-anchor="end">${cToF(r.t).toFixed(0)}°F</text>`;
   }
-  return `<div class="vp-h">feet above sea level</div><svg class="vp-svg" viewBox="0 0 322 ${H}" role="img" aria-label="Wind at each pressure level, drawn at its real height">${g}</svg>`;
+  return `<div class="vp-h">feet above sea level</div><svg class="vp-svg" viewBox="0 0 322 ${H}" role="img" aria-label="Wind at each pressure level, drawn at its real height">${g}${bands}${words}</svg>`;   // a band is the panel's own color: where levels crowd, a neighbor's line stops at the words and shows again past them
 }
 // The hodograph: every level's wind from the middle of one circle, pointing the way the air is going,
 // joined bottom to top. The line between two dots is the shear between those two levels.

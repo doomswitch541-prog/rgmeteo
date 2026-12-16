@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en" class="doc">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://noaa-mrms-pds.s3.amazonaws.com https://nowcoast.noaa.gov https://opengeo.ncep.noaa.gov https://api.rainviewer.com https://tilecache.rainviewer.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>rgmeteo · guide</title>
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="rgmeteo">
+<meta property="og:title" content="rgmeteo · guide">
+<meta property="og:description" content="continuity of weather — read the loop, not the answer">
+<meta property="og:url" content="https://doomswitch541-prog.github.io/rgmeteo/guide.html">
+<meta property="og:image" content="https://doomswitch541-prog.github.io/rgmeteo/img/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="rgmeteo: a weather globe with live wind over the Americas.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="rgmeteo · guide">
+<meta name="twitter:description" content="continuity of weather — read the loop, not the answer">
+<meta name="twitter:image" content="https://doomswitch541-prog.github.io/rgmeteo/img/share.png">
+<link rel="stylesheet" href="/rgmeteo/styles.css">
+<link rel="icon" type="image/png" sizes="32x32" href="/rgmeteo/icons/icon-32.png">
+<link rel="apple-touch-icon" href="/rgmeteo/icons/icon-180.png">
+<link rel="manifest" href="/rgmeteo/manifest.webmanifest">
+<meta name="theme-color" content="#05080b">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="rgmeteo">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">rg<span>meteo</span></div>
+    <nav class="nav">
+      <a href="/rgmeteo/" class="navlink">Flow</a>
+      <a href="/rgmeteo/webgl.html" class="navlink">Globe<span class="beta">GL</span></a>
+    </nav>
+    <div class="spacer"></div>
+    <a href="/rgmeteo/guide.html" class="navguide on" aria-current="page">guide</a>
+  </header>
+
+  <main class="doc-in">
+    <h1>Guide</h1>
+
+    <section>
+      <h2>On the page right now</h2>
+      <dl class="runs" id="runs"><div><dt>Looking</dt><dd>…</dd></div></dl>
+    </section>
+
+    <section>
+      <h2>How often there's wind</h2>
+      <p>The range button sits at the end of the time bar. Each press goes to the next one.</p>
+      <table class="ranges">
+        <thead><tr><th>Button</th><th>Wind every</th><th>Good for</th></tr></thead>
+        <tbody>
+          <tr data-hours="12" data-step="1"><td><span class="ctl">12h</span></td><td>1 hour</td><td>this afternoon</td></tr>
+          <tr data-hours="24" data-step="3"><td><span class="ctl">24h</span></td><td>3 hours</td><td>today and tonight</td></tr>
+          <tr data-hours="48" data-step="3"><td><span class="ctl">48h</span></td><td>3 hours</td><td>a front coming through</td></tr>
+          <tr data-hours="120" data-step="6"><td><span class="ctl">5 days</span></td><td>6 hours</td><td>the big pattern</td></tr>
+        </tbody>
+      </table>
+      <p>Between those hours the wind blends, so it moves smoothly. There's a wind point about every 60 miles, so the big flow is right on and a single valley or mountain pass can be blowing its own way.</p>
+      <p>The wind is NOAA's GFS model. A new run starts at 12 AM, 6 AM, noon and 6 PM Central (1, 7, 1 and 7 in the summer) and takes a few hours to come out. The timeline starts at the run's own hour. When it starts at 6am, you're looking at the 6 AM run.</p>
+    </section>
+
+    <section>
+      <h2>The timeline</h2>
+      <div class="timeline pic" aria-hidden="true">
+        <div class="tl-ticks">
+          <div class="tl-past" style="width:46%"></div><div class="tl-now" style="left:46%"></div><div class="tl-nowlab" style="left:46%">NOW</div>
+          <div class="tl-base"></div>
+          <div class="tl-tick major" style="left:0"></div><div class="tl-tick minor" style="left:12.5%"></div><div class="tl-tick major" style="left:25%"></div><div class="tl-tick minor" style="left:37.5%"></div><div class="tl-tick minor" style="left:50%"></div><div class="tl-tick minor" style="left:62.5%"></div><div class="tl-tick major day" style="left:75%"></div><div class="tl-tick minor" style="left:87.5%"></div><div class="tl-tick major" style="left:100%"></div>
+          <div class="tl-lab first" style="left:0">6am</div><div class="tl-lab" style="left:25%">12pm</div><div class="tl-lab day" style="left:75%">Thu</div><div class="tl-lab last" style="left:100%">6am</div>
+        </div>
+        <div class="tl-head" style="left:64%"></div>
+      </div>
+      <dl class="keys">
+        <div><dt><i class="mk now"></i>White line</dt><dd>Right now. Left of it already happened, right of it is forecast.</dd></div>
+        <div><dt><i class="mk head"></i>Yellow line</dt><dd>The time you're looking at. Drag it anywhere.</dd></div>
+        <div><dt><span class="ctl">Now</span></dt><dd>Back to this minute. It lights up when you're somewhere else.</dd></div>
+        <div><dt><span class="ctl">▶</span></dt><dd>Plays the forecast.</dd></div>
+        <div><dt><span class="ctl">⏱ 1×</span></dt><dd>How fast the forecast plays.</dd></div>
+        <div><dt><span class="ctl">💨 1×</span></dt><dd>How fast the streaks move. The clock stays put.</dd></div>
+      </dl>
+    </section>
+
+    <section>
+      <h2>Getting around</h2>
+      <dl class="keys">
+        <div><dt>One finger</dt><dd>Turns the globe.</dd></div>
+        <div><dt>Two fingers</dt><dd>Zoom, right where your fingers are.</dd></div>
+        <div><dt>Press twice</dt><dd>Zooms in on that spot.</dd></div>
+        <div><dt>Press once</dt><dd>Puts a dot there and reads the weather: wind, temperature, humidity, pressure, and how far the dot is from the closest place.</dd></div>
+        <div><dt>SW wind</dt><dd>It's blowing <b>from</b> the southwest. Every wind on here is named for where it comes from.</dd></div>
+      </dl>
+      <p>Open the dot all the way and there are three charts of the air above it. <b>Wind by height</b> goes from the ground to the jet stream. The <b>hodograph</b> shows how the wind turns as you go up. The <b>Skew-T</b> is temperature in red and dew point in green, so where they touch, there's cloud.</p>
+    </section>
+
+    <section>
+      <h2>Levels</h2>
+      <dl class="keys">
+        <div><dt>Surface</dt><dd>33 feet off the ground. What you feel.</dd></div>
+        <div><dt>850</dt><dd>About 5,000 feet. The wind that hauls Gulf moisture north.</dd></div>
+        <div><dt>500</dt><dd>About 18,000 feet. The big waves that steer storms.</dd></div>
+        <div><dt>250</dt><dd>About 34,000 feet. The jet stream.</dd></div>
+      </dl>
+      <p><b>Compare</b> puts two on the globe at once: two heights, or GFS next to the euro at the same height and time. Blue is the lower one or GFS, amber is the upper one or the euro.</p>
+    </section>
+
+    <section>
+      <h2>Layers and their colors</h2>
+      <dl class="ramps">
+        <div><dt>Wind streaks</dt><dd><i style="background:linear-gradient(90deg,rgba(120,180,220,.7),rgba(180,230,180,.9),#ffd678)"></i><span>calm</span><span>jet</span></dd></div>
+        <div><dt>Temperature</dt><dd><i data-ramp="temp" style="background:linear-gradient(90deg,rgb(28,20,70),rgb(40,60,160),rgb(40,140,210),rgb(90,200,210),rgb(90,200,120),rgb(180,220,70),rgb(245,210,60),rgb(240,130,40),rgb(210,50,40))"></i><span>−40°F</span><span>120°F</span></dd></div>
+        <div><dt>Wind speed</dt><dd><i data-ramp="wind" style="background:linear-gradient(90deg,rgba(40,90,150,0),rgb(60,140,200),rgb(70,200,190),rgb(150,220,90),rgb(245,215,70),rgb(240,130,45),rgb(225,60,55),rgb(250,245,255))"></i><span>0</span><span>150 mph</span></dd></div>
+        <div><dt>Instability (CAPE)</dt><dd><i data-ramp="cape" style="background:linear-gradient(90deg,rgba(60,120,60,0),rgb(70,150,70),rgb(150,210,70),rgb(240,220,70),rgb(240,150,45),rgb(225,60,45),rgb(220,70,190))"></i><span>0</span><span>4000 J/kg</span></dd></div>
+        <div><dt>Radar</dt><dd><i data-ramp="radar" style="background:linear-gradient(90deg,rgba(120,205,230,.6),rgb(60,170,210),rgb(10,95,150),rgb(120,190,60),rgb(255,225,40),rgb(255,170,20),rgb(235,30,25),rgb(170,0,20),rgb(235,70,220),rgb(255,255,255))"></i><span>10</span><span>75 dBZ</span></dd></div>
+        <div data-door="github"><dt>Radar on a phone</dt><dd><i data-ramp="noaa" style="background:linear-gradient(90deg,rgb(130,125,170),rgb(85,110,180),rgb(80,200,190),rgb(30,200,50),rgb(10,120,20),rgb(250,240,40),rgb(250,150,10),rgb(240,20,20),rgb(160,0,20),rgb(230,60,220),rgb(255,255,255))"></i><span>10</span><span>75 dBZ</span></dd></div>
+      </dl>
+      <p><b>CAPE</b> is fuel for thunderstorms. The more there is, the harder a storm can go up.</p>
+      <p><b>Radar</b> is real scans up to now. Past now it's the forecast from NOAA's HRRR model, every 15 minutes out to 18 hours from its run, and the legend says <span class="fcst">forecast</span>.</p>
+      <p><b>Water vapor</b> and <b>Clouds</b> are satellite pictures. Bright is moist air on one, and high cold cloud tops on the other.</p>
+      <p><b>Pressure isobars</b> draws the lines with H and L. The small arrow is the change in 3 hours: <span style="color:rgb(150,200,255)">↑ rising</span>, <span style="color:rgb(255,170,120)">↓ falling</span>.</p>
+    </section>
+
+    <section>
+      <h2>Where it comes from</h2>
+      <p>Wind and the radar forecast: NOAA. US radar and satellite: NOAA. World radar: RainViewer. Land and city lights: NASA. Borders and names: Natural Earth. The euro: © European Centre for Medium-Range Weather Forecasts (ECMWF), <a href="https://www.ecmwf.int" target="_blank" rel="noopener noreferrer">www.ecmwf.int</a>, under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>, thinned to 1° and rounded.</p>
+    </section>
+
+    <p class="doc-back"><a href="/rgmeteo/" class="ctl">Back to the globe</a></p>
+  </main>
+
+  <script src="/rgmeteo/js/notices.js"></script>
+  <script src="/rgmeteo/js/windpack.js"></script>
+  <script src="/rgmeteo/js/api.js"></script>
+  <script src="/rgmeteo/js/guide.js"></script>
+</body>
+</html>
